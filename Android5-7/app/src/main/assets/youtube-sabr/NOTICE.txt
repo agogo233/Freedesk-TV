@@ -1,0 +1,8 @@
+SABR protocol field numbers and UMP integer layout are based on SmartTube's MIT-licensed schemas:
+https://github.com/yuliskov/SmartTube/tree/3d6aa1614241187f7c388d5f374e6f83b8579494/exoplayer-amzn-2.10.6/library/sabr
+Copyright (c) 2020-present yuliskov. License: LICENSE-SmartTube.txt.
+Freedesk uses a bounded Kotlin wire implementation and the existing Media3 runtime.
+
+po_token.html is from MediaServiceCore (MIT), pinned to:
+https://github.com/yuliskov/MediaServiceCore/blob/05feeb7e7889ab0243e9d44cb06bc8a7d3f066b6/youtubeapi/src/main/assets/potokennp2/po_token2.html
+See ../youtube-n/LICENSE-MediaServiceCore.txt. It runs in a temporary WebView with network and file access blocked.

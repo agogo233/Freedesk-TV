@@ -1,0 +1,1454 @@
+package com.freedesk.tv
+
+import android.os.Bundle
+import android.os.Trace
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.MediaMetadata
+import androidx.media3.common.Player
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.datasource.DataSource
+import androidx.media3.datasource.DataSpec
+import androidx.media3.datasource.TransferListener
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.session.MediaSession
+import androidx.media3.session.MediaSessionService
+import androidx.media3.session.SessionCommand
+import androidx.media3.session.SessionResult
+import com.google.common.util.concurrent.Futures
+import com.google.common.util.concurrent.ListenableFuture
+import kotlinx.coroutines.*
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.drop
+import org.json.JSONObject
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+class PlaybackService : MediaSessionService() {
+    private var session: MediaSession? = null
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val playbackPreferences by lazy { PlaybackPreferences(this) }
+    // Drain final checkpoints independently of the UI/player cancellation below.
+    private val persistenceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val persistenceJobs = mutableListOf<Job>()
+    private lateinit var store: LibraryStore
+    private data class MusicCheckpoint(val state: MusicSessionState, val savedAt: Long)
+    private val snapshots = Channel<MusicCheckpoint>(Channel.CONFLATED)
+    private val positionWriteSignal = Channel<Unit>(Channel.CONFLATED)
+    private val pendingPositionWrites = ArrayDeque<PositionWrite>()
+    private var videoExitQueued = false
+    private var restoring = false
+    private var changed = false
+    private var savedMusic: MusicSessionState? = null
+    private val musicReady = CompletableDeferred<Unit>()
+    private var domain = ""
+    private val playbackDescriptions = android.util.LruCache<String, Media>(2)
+    private lateinit var musicPlayer: MusicPlayer
+    private lateinit var equalizer: MusicEqualizer
+    private var liveRequest = ""
+    private val liveWindowRecoveries = mutableSetOf<String>()
+    private var liveRouting: LiveRouting? = null
+    private var liveRecovery: Job? = null
+    private val resolvedPlayback = android.util.LruCache<String, ResolvedPlayback>(64)
+    private val resolvedPlaybackByUrl = android.util.LruCache<String, ResolvedPlayback>(64)
+    private val preparedSourceHeaders = android.util.LruCache<String, Map<String, String>>(64)
+    private val cachedSources = android.util.LruCache<String, Source>(64)
+    private data class PrefetchedResolve(val result: ResolvedPlayback, val digest: String, val at: Long)
+    private val prefetchedPlayback = android.util.LruCache<String, PrefetchedResolve>(16)
+    private val inFlightPrefetch = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<ResolvedPlayback?>>()
+    private val vodAutoReconnectAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val vodFailedPlaybackLines = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    private val leaseFailureCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private var vodRecoveryJob: Job? = null
+    private val loadTiming = PlaybackLoadTiming()
+    private data class LeaseOwner(val source: Source, val created: Long, @Volatile var used: Boolean = false)
+    private val runtimeLeases = java.util.concurrent.ConcurrentHashMap<String, LeaseOwner>()
+    private var pendingNext = ""
+    private var nextJob: Job? = null
+    private var failedNext = ""
+    private var withoutNext = ""
+
+    private fun queueNextEpisode(player: Player) {
+        if (player.playbackState != Player.STATE_READY || player.mediaItemCount != 1 ||
+            !playbackPreferences[PlaybackPreferences.autoNext]) return
+        val item = player.currentMediaItem ?: return
+        val id = item.mediaId
+        if (id == failedNext || id == pendingNext || id == withoutNext) return
+        if (pendingMediaChange?.let { change -> change.expected?.any { it.first == id } != true } == true) return
+        val extras = item.mediaMetadata.extras ?: return
+        val payload = extras.getString("media") ?: return
+        val current = originalEpisode(item)
+        val lineName = extras.getString("line")
+        nextJob?.cancel()
+        pendingNext = id
+        nextJob = scope.launch {
+            try {
+                val prepared = withContext(Dispatchers.Default) {
+                    val media = runCatching { readPlaybackMedia(payload) }.getOrNull() ?: return@withContext null
+                    val line = media.lines.firstOrNull { it.name == lineName && current in it.episodes } ?: return@withContext null
+                    val episode = followingEpisode(line, current) ?: return@withContext null
+                    media to buildPlaybackItem(media, episode, line.name, payload)
+                }
+                if (prepared == null) { withoutNext = id; return@launch }
+                val (media, next) = prepared
+                val resolved = resolveItem(next, media)
+                if (player.currentMediaItem?.mediaId == id && player.mediaItemCount == 1 &&
+                    playbackPreferences[PlaybackPreferences.autoNext]) player.addMediaItem(resolved)
+            } catch (failure: Exception) {
+                if (failure is CancellationException && failure !is TimeoutCancellationException) throw failure
+                currentCoroutineContext().ensureActive()
+                if (player.currentMediaItem?.mediaId == id) {
+                    failedNext = id
+                    player.replaceMediaItem(player.currentMediaItemIndex, nextFailureNotice(player.currentMediaItem!!))
+                }
+            } finally {
+                if (nextJob === currentCoroutineContext().job) { pendingNext = ""; nextJob = null }
+            }
+        }
+    }
+
+    private class MediaChange {
+        var expected: List<Pair<String, String>>? = null
+        var acknowledgementQueued = false
+        val applied = CompletableDeferred<Unit>()
+    }
+    private var pendingMediaChange: MediaChange? = null
+    private var pendingMediaJob: Job? = null
+    private val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private sealed interface PositionWrite
+    private data class PositionCheckpoint(
+        val payload: String,
+        val episode: Episode,
+        val line: String,
+        val position: Long,
+        val duration: Long,
+        val itemId: String,
+        val isPlaying: Boolean,
+        val savedAt: Long,
+    ) : PositionWrite {
+        fun isSameEpisode(other: PositionCheckpoint) = episode == other.episode && line == other.line && payload == other.payload
+
+        fun isSameState(other: PositionCheckpoint, live: Boolean) = itemId == other.itemId &&
+            (live || position.coerceAtLeast(0) == other.position.coerceAtLeast(0)) &&
+            duration.coerceAtLeast(0) == other.duration.coerceAtLeast(0) && isPlaying == other.isPlaying && isSameEpisode(other)
+    }
+    private data class SavedVideoCheckpoint(val value: PositionCheckpoint, val snapshot: PlaybackRestoreSnapshot,
+        val historyRevision: Long, val sourceRevision: Long)
+    private data class StopVideo(val checkpoint: PositionCheckpoint?, val stoppedAt: Long) : PositionWrite
+
+    private fun queuePositionWrite(write: PositionWrite) {
+        synchronized(pendingPositionWrites) {
+            val previous = pendingPositionWrites.lastOrNull() as? PositionCheckpoint
+            val latest = when (write) {
+                is PositionCheckpoint -> write
+                is StopVideo -> write.checkpoint
+            }
+            if (previous != null && latest != null && previous.isSameEpisode(latest)) pendingPositionWrites.removeLast()
+            pendingPositionWrites.addLast(write)
+        }
+        positionWriteSignal.trySend(Unit)
+    }
+
+    private fun readPlaybackMedia(payload: String): Media = playbackDescriptions.get(payload) ?: run {
+        Trace.beginSection("PlaybackService.decodeDescription")
+        try { Media.from(JSONObject(payload)).also { playbackDescriptions.put(payload, it) } }
+        finally { Trace.endSection() }
+    }
+
+    private fun restoreSnapshot(write: PositionCheckpoint, media: Media, saved: SavedVideoCheckpoint?): PlaybackRestoreSnapshot? {
+        if (saved != null && saved.value.isSameEpisode(write)) {
+            val position = if (media.domain == "live") 0L else write.position.coerceAtLeast(0)
+            return saved.snapshot.copy(position = position, savedAt = write.savedAt)
+        }
+        Trace.beginSection("PlaybackService.checkpointEpisodeIndex")
+        return try { PlaybackRestoreSnapshot.from(media, write.episode, write.line, write.position, savedAt = write.savedAt) }
+        finally { Trace.endSection() }
+    }
+    private suspend fun awaitNativeMediaChange() = withTimeout(32_000) {
+        while (true) { val change = pendingMediaChange ?: break; change.applied.await() }
+    }
+
+    private suspend fun resolveItem(item: MediaItem, prefetchedMedia: Media? = null): MediaItem = withContext(Dispatchers.IO) {
+        val startedAt = android.os.SystemClock.elapsedRealtime()
+        if (prefetchedMedia == null) {
+            loadTiming.start(item.mediaId)
+            loadTiming.resolved(item.mediaId, 0, false)
+        }
+        val extras = item.mediaMetadata.extras ?: return@withContext item
+        val media = prefetchedMedia ?: extras.getString("media")?.let(::readPlaybackMedia) ?: return@withContext item
+        val source = store.source(media.sourceId)?.also { cachedSources.put(it.id, it) }
+        if (extras.containsKey("liveAutoSelect")) require(source?.kind == -1 && source.enabled) { "直播来源已变化，请重新选择" }
+        if (source == null) return@withContext item
+        if (media.domain == "live" && source.kind == -1) {
+            require(source.enabled) { "直播来源已停用，请重新选择" }
+            val revision = store.activeRevision(source.origin)
+            return@withContext if (extras.getBoolean("liveAutoSelect")) withContext(Dispatchers.Main.immediate) {
+                liveRouting?.initial(item, media, source, revision) ?: LiveRouting.bind(item, source.configDigest, revision)
+            } else LiveRouting.bind(item, source.configDigest, revision)
+        }
+        if (source.kind !in setOf(3, 4)) {
+            val targetUrl = item.localConfiguration?.uri?.toString().orEmpty()
+            preparedSourceHeaders.put(item.mediaId, SourceHttpRedirects.playbackHeaders(source, targetUrl))
+            HostHttp.prefetchDns(targetUrl)
+            return@withContext item
+        }
+        val episode = originalEpisode(item)
+        val lineName = extras.getString("line").orEmpty()
+        var effectiveEpisode = episode
+        var effectiveLine = lineName
+        var fallbackNotice = ""
+        val prefetchKey = stableId(source.id, source.configDigest, lineName, episode.url)
+        val cachedPrefetch = prefetchedPlayback.remove(prefetchKey)?.takeIf {
+            it.digest == source.configDigest && android.os.SystemClock.elapsedRealtime() - it.at in 0..60_000L
+        } ?: inFlightPrefetch[prefetchKey]?.let { inflight ->
+            runCatching { withTimeoutOrNull(8_000) { inflight.await() } }.getOrNull()?.let {
+                prefetchedPlayback.remove(prefetchKey)
+                PrefetchedResolve(it, source.configDigest, android.os.SystemClock.elapsedRealtime())
+            }
+        }
+        loadTiming.start(item.mediaId, true)
+        val repo = CatalogRepository(this@PlaybackService)
+        val result = cachedPrefetch?.result ?: run {
+            val primaryAttempt = runCatching {
+                withTimeout(32_000) { repo.resolve(source, episode, lineName) }
+            }
+            primaryAttempt.getOrElse { primaryFailure ->
+                if (primaryFailure is CancellationException && primaryFailure !is TimeoutCancellationException) throw primaryFailure
+                val msg = primaryFailure.message.orEmpty()
+                val blockedByPolicy = msg.contains("尚未批准") || msg.contains("已停用") || msg.contains("已变化") || msg.contains("默认解析器已变化")
+                val fallbacks = if (!blockedByPolicy && media.domain == "vod") {
+                    prioritizeVodFallbackLines(media, lineName, episode, maxCandidates = 4)
+                } else emptyList()
+                var recovered: ResolvedPlayback? = null
+                val fallbackDeadline = android.os.SystemClock.elapsedRealtime() + if (panCloudFamily(lineName, episode.url).isNotBlank()) 16_000L else 26_000L
+                for ((altLine, altEpisode) in fallbacks) {
+                    ensureActive()
+                    val remaining = fallbackDeadline - android.os.SystemClock.elapsedRealtime()
+                    if (remaining < 3_000L) break
+                    val altResult = runCatching {
+                        withTimeout(minOf(8_000L, remaining)) { repo.resolve(source, altEpisode, altLine) }
+                    }.onFailure { err ->
+                        if (err is CancellationException && err !is TimeoutCancellationException) throw err
+                    }.getOrNull()
+                    if (altResult != null) {
+                        android.util.Log.i("FreedeskParser", "vod line auto-fallback ok from=$lineName to=$altLine")
+                        effectiveLine = altLine
+                        effectiveEpisode = altEpisode
+                        fallbackNotice = "原线路不可用，已自动切换至「$altLine」线路"
+                        recovered = altResult
+                        break
+                    }
+                }
+                val mapped = sourcePlaybackFailure(source, primaryFailure as? Exception ?: IllegalStateException(msg))
+                val safeReason = msg.take(80).replace(Regex("[A-Za-z][A-Za-z0-9+.-]*://\\S+"), "<url>")
+                android.util.Log.w("FreedeskPlayback", "resolve fail kind=${source.kind} line=$lineName stage=${mapped.stage} cause=${primaryFailure.javaClass.simpleName} reason=$safeReason msg=${mapped.message}")
+                recovered ?: throw mapped
+            }
+        }
+        ensureActive()
+        require(store.source(source.id)?.copy(health = "", checkedAt = 0) == source.copy(health = "", checkedAt = 0)) { "来源配置已变化，请重新选择" }
+        val resolvedAt = android.os.SystemClock.elapsedRealtime()
+        loadTiming.resolved(item.mediaId, resolvedAt - startedAt, true)
+        val parsedUri = runCatching { java.net.URI(result.url) }.getOrNull()
+        android.util.Log.i("FreedeskPlayback", "resolve ok src=${source.name.take(20)} line=$effectiveLine ms=${resolvedAt - startedAt} prefetched=${cachedPrefetch != null} scheme=${parsedUri?.scheme.orEmpty()} host=${parsedUri?.host.orEmpty()} port=${parsedUri?.port ?: -1} lease=${result.lease.isNotBlank()} hdrs=${result.headers.keys.joinToString(",")}")
+        resolvedPlayback.put(item.mediaId, result)
+        if (result.url.isNotBlank()) resolvedPlaybackByUrl.put(result.url, result)
+        preparedSourceHeaders.put(item.mediaId, SourceHttpRedirects.playbackHeaders(source, result.url))
+        HostHttp.prefetchDns(result.url)
+        if (result.lease.isNotBlank()) runtimeLeases[result.lease] = LeaseOwner(source, android.os.SystemClock.elapsedRealtime())
+        item.buildUpon().setUri(result.url).setMimeType(result.mime.takeIf { it.isNotBlank() })
+            .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(Bundle(extras).apply {
+                putString("episodeUrl", effectiveEpisode.url)
+                putString("episode", effectiveEpisode.name)
+                putString("line", effectiveLine)
+                if (fallbackNotice.isNotBlank()) putString("nextNotice", fallbackNotice)
+            }).build()).build()
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        store = (application as FreedeskApplication).library
+        ParserHealthMemory.attachStore(java.io.File(cacheDir, "parser-health-v1.json"))
+        val sourceFactory = DefaultMediaSourceFactory(this)
+        val perSourceFactory = object : androidx.media3.exoplayer.source.MediaSource.Factory by sourceFactory {
+            override fun createMediaSource(mediaItem: MediaItem): androidx.media3.exoplayer.source.MediaSource {
+                val media = mediaItem.mediaMetadata.extras?.getString("media")?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                val musicPath = media?.locationPath?.takeIf(String::isNotBlank) ?: media?.remoteId?.takeIf { media.sourceId !in setOf("nas", "webdav") }
+                val targetUrl = mediaItem.localConfiguration?.uri?.toString().orEmpty()
+                val sourceHeaders = preparedSourceHeaders.get(mediaItem.mediaId)
+                    ?: SourceHttpRedirects.playbackHeaders(media?.takeIf { it.sourceId != "local" }?.let { cachedSources.get(it.sourceId) }, targetUrl)
+                val resolvedEntry = resolvedPlayback.get(mediaItem.mediaId) ?: resolvedPlaybackByUrl.get(targetUrl)
+                val headers = sourceHeaders.entries.associate { it.key.lowercase() to it.value } +
+                    resolvedEntry?.headers.orEmpty().entries.associate { it.key.lowercase() to it.value }
+                val http = HostHttp.playbackFactory(targetUrl, headers)
+                val episodeName = mediaItem.mediaMetadata.extras?.getString("episode").orEmpty()
+                val episodeUrl = mediaItem.mediaMetadata.extras?.getString("episodeUrl").orEmpty()
+                val isoTarget = IsoBlurayHint.looksLikeIso(episodeName, episodeUrl, targetUrl, media?.title.orEmpty())
+                val rawUpstreamFactory: () -> DataSource = {
+                    RoutingDataSource(
+                        DefaultDataSource.Factory(this@PlaybackService, http).createDataSource(),
+                        SmbDataSource(this@PlaybackService, media?.sourceId ?: "nas", musicPath),
+                        WebDavDataSource(this@PlaybackService, media?.sourceId ?: "webdav", musicPath),
+                    )
+                }
+                val dataSourceFactory = DataSource.Factory {
+                    if (isoTarget) {
+                        IsoBlurayDataSource(
+                            upstreamFactory = rawUpstreamFactory,
+                            cacheKey = stableId(mediaItem.mediaId, targetUrl, episodeName),
+                            enabled = true,
+                        )
+                    } else rawUpstreamFactory()
+                }
+                val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory().apply {
+                    if (isoTarget) setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
+                }
+                val factory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy(media?.domain == "live"))
+                // 蓝光 ISO 经 IsoBlurayDataSource 透明解包为标准 MPEG-TS 流时清除潜在的无效 MIME 干扰。
+                val effectiveItem = if (isoTarget) {
+                    mediaItem.buildUpon().setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP2T).build()
+                } else mediaItem
+                return factory.createMediaSource(effectiveItem)
+            }
+        }
+        val selector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(this)
+        selector.parameters = selector.buildUponParameters().setExceedRendererCapabilitiesIfNecessary(false).build()
+        // 面向电视盒子极速起播缓冲策略：首帧 600ms 快开，弱网复播抬高至 2500ms 减少反复抖动，并设 64 MiB 样本上限防 4K 原盘撑爆低内存盒子。
+        val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
+            .setBufferDurationsMs(15_000, 30_000, 600, 2_500)
+            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setPrioritizeTimeOverSizeThresholds(false)
+            .build()
+        val renderersFactory = androidx.media3.exoplayer.DefaultRenderersFactory(this)
+            .setEnableDecoderFallback(true)
+        var downgradedMediaId = ""
+        var containerFallbackMediaId = ""
+        var containerFallbackStage = 0
+        val player = ExoPlayer.Builder(this, renderersFactory)
+            .setLoadControl(loadControl)
+            .setTrackSelector(selector)
+            .setMediaSourceFactory(perSourceFactory)
+            .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
+            .setHandleAudioBecomingNoisy(true).build()
+        fun liveRoutes(): LiveRouting = liveRouting
+            ?: LiveRouting(this, store, player, scope, ::readPlaybackMedia).also { liveRouting = it }
+        equalizer = MusicEqualizer(this)
+        var pendingMusicNavigation: MusicNavigation? = null
+        val videoFrames = java.util.concurrent.atomic.AtomicLong()
+        var renderedMediaId = ""
+        var renderedAt = 0L
+        var audioInput: androidx.media3.common.Format? = null
+        var audioInputId = ""
+        var audioDecoder = ""
+        var audioOutput: androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig? = null
+        var audioTrackInitializations = 0
+        var audioTrackReleases = 0
+        val initializedAudioTracks = mutableListOf<androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig>()
+        fun eventMediaId(event: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime) =
+            if (!event.timeline.isEmpty && event.windowIndex in 0 until event.timeline.windowCount)
+                event.timeline.getWindow(event.windowIndex, androidx.media3.common.Timeline.Window()).mediaItem.mediaId else ""
+        player.setVideoFrameMetadataListener { _, _, _, _ -> videoFrames.incrementAndGet(); playbackStats.renderedFrames.incrementAndGet() }
+        player.addAnalyticsListener(object : androidx.media3.exoplayer.analytics.AnalyticsListener {
+            override fun onMediaItemTransition(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, mediaItem: MediaItem?, reason: Int) {
+                loadTiming.selected(mediaItem?.mediaId.orEmpty(), eventTime.realtimeMs)
+            }
+            override fun onRenderedFirstFrame(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, output: Any, renderTimeMs: Long) {
+                renderedMediaId = if (!eventTime.timeline.isEmpty && eventTime.windowIndex in 0 until eventTime.timeline.windowCount)
+                    eventTime.timeline.getWindow(eventTime.windowIndex, androidx.media3.common.Timeline.Window()).mediaItem.mediaId else ""
+                renderedAt = renderTimeMs
+                loadTiming.frame(renderedMediaId, renderTimeMs)
+                liveRouting?.frame(renderedMediaId, renderTimeMs)
+            }
+            override fun onLoadCompleted(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo, mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData) {
+                val id = eventMediaId(eventTime)
+                loadTiming.loaded(id, loadEventInfo.bytesLoaded, loadEventInfo.loadDurationMs)
+                if (mediaLoadData.dataType == C.DATA_TYPE_MEDIA)
+                    liveRouting?.loaded(id, loadEventInfo.bytesLoaded, loadEventInfo.loadDurationMs)
+            }
+            override fun onLoadError(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, loadEventInfo: androidx.media3.exoplayer.source.LoadEventInfo, mediaLoadData: androidx.media3.exoplayer.source.MediaLoadData, error: java.io.IOException, wasCanceled: Boolean) {
+                loadTiming.error(eventMediaId(eventTime))
+                val httpCode = liveHttpStatus(error)
+                val root = generateSequence<Throwable>(error) { it.cause }.take(6).lastOrNull() ?: error
+                android.util.Log.w("FreedeskPlayback", "load error host=${loadEventInfo.uri.host.orEmpty()} port=${loadEventInfo.uri.port} durMs=${loadEventInfo.loadDurationMs} bytes=${loadEventInfo.bytesLoaded} http=$httpCode canceled=$wasCanceled err=${error.javaClass.simpleName} root=${root.javaClass.simpleName}:${root.message?.take(100)?.replace(Regex("[A-Za-z][A-Za-z0-9+.-]*://\\S+"), "<url>")}")
+            }
+            override fun onAudioInputFormatChanged(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, format: androidx.media3.common.Format, decoderReuseEvaluation: androidx.media3.exoplayer.DecoderReuseEvaluation?) {
+                audioInput = format; audioInputId = eventMediaId(eventTime)
+            }
+            override fun onAudioDecoderInitialized(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, decoderName: String, initializedTimestampMs: Long, initializationDurationMs: Long) { audioDecoder = decoderName }
+            override fun onAudioDecoderReleased(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, decoderName: String) { if (audioDecoder == decoderName) audioDecoder = "" }
+            override fun onAudioTrackInitialized(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, audioTrackConfig: androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig) {
+                // ponytail: cap pending release records at 16; unmatched old releases may hide information, never invent it.
+                if (initializedAudioTracks.size >= 16) initializedAudioTracks.removeAt(0)
+                audioTrackInitializations++
+                initializedAudioTracks.add(audioTrackConfig); audioOutput = audioTrackConfig
+            }
+            override fun onAudioTrackReleased(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, audioTrackConfig: androidx.media3.exoplayer.audio.AudioSink.AudioTrackConfig) {
+                audioTrackReleases++
+                val index = initializedAudioTracks.indexOfFirst { it.encoding == audioTrackConfig.encoding && it.sampleRate == audioTrackConfig.sampleRate && it.channelConfig == audioTrackConfig.channelConfig && it.bufferSize == audioTrackConfig.bufferSize && it.offload == audioTrackConfig.offload && it.tunneling == audioTrackConfig.tunneling }
+                if (index >= 0) { val removed = initializedAudioTracks.removeAt(index); if (audioOutput === removed) audioOutput = null }
+            }
+            override fun onAudioDisabled(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, counters: androidx.media3.exoplayer.DecoderCounters) {
+                audioInput = null; audioInputId = ""; audioDecoder = ""
+                // Renderer disable may retain the AudioTrack for the next stream; its release callback owns output cleanup.
+            }
+            override fun onDroppedVideoFrames(eventTime: androidx.media3.exoplayer.analytics.AnalyticsListener.EventTime, droppedFrames: Int, elapsedMs: Long) {
+                playbackStats.droppedFrames.addAndGet(droppedFrames.toLong())
+                liveRouting?.dropped(eventMediaId(eventTime), droppedFrames)
+            }
+        })
+        fun removeSong(id: String) {
+            val index = (0 until player.mediaItemCount).firstOrNull { player.getMediaItemAt(it).mediaId == id } ?: return
+            if (player.currentMediaItem?.mediaId == id) {
+                val next = player.currentTimeline.getNextWindowIndex(index,
+                    if (player.repeatMode == Player.REPEAT_MODE_ONE) Player.REPEAT_MODE_OFF else player.repeatMode, player.shuffleModeEnabled)
+                if (next != C.INDEX_UNSET && next != index) player.seekToDefaultPosition(next)
+                else { player.pause(); player.stop() }
+            }
+            player.removeMediaItem(index)
+        }
+        var nonVideoTrackParameters: androidx.media3.common.TrackSelectionParameters? = null
+        musicPlayer = MusicPlayer(player) { incoming ->
+            saveMusicQueue()
+            val next = incoming.firstOrNull()?.mediaMetadata?.extras?.getString("domain").orEmpty()
+            if (next in setOf("vod", "live")) {
+                if (domain !in setOf("vod", "live")) nonVideoTrackParameters = player.trackSelectionParameters
+                val audioLanguage = playbackPreferences[PlaybackPreferences.audioLanguage]
+                val textLanguage = playbackPreferences[PlaybackPreferences.subtitleLanguage]
+                player.trackSelectionParameters = player.trackSelectionParameters.buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_AUDIO).clearOverridesOfType(C.TRACK_TYPE_TEXT).clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                    .setPreferredAudioLanguage(audioLanguage.takeIf { it in setOf("zh", "en", "ja") })
+                    .setPreferredTextLanguage(textLanguage.takeIf { it in setOf("zh", "en", "ja") })
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, textLanguage == "off").build()
+            } else if (next == "music") {
+                nonVideoTrackParameters?.let { player.trackSelectionParameters = it }
+                nonVideoTrackParameters = null
+            }
+            if (next != domain) {
+                // Apply defaults before later controller mode commands, not in delayed onEvents.
+                domain = next
+                player.repeatMode = if (next == "music") savedMusic?.repeatMode ?: Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_OFF
+                player.shuffleModeEnabled = next == "music" && savedMusic?.shuffle == true
+            }
+            pendingMusicNavigation = if (next == "music" && incoming.map { it.mediaId }.toSet() == savedMusic?.queue?.map { it.id }?.toSet()) savedMusic?.navigation else null
+        }
+        session = MediaSession.Builder(this, musicPlayer).setCallback(object : MediaSession.Callback {
+            override fun onAddMediaItems(session: MediaSession, controller: MediaSession.ControllerInfo, mediaItems: MutableList<MediaItem>): ListenableFuture<MutableList<MediaItem>> {
+                if (controller.packageName != packageName) return Futures.immediateFailedFuture(SecurityException("仅允许本应用设置播放内容"))
+                val change = MediaChange()
+                nextJob?.cancel(); nextJob = null; pendingNext = ""; failedNext = ""; withoutNext = ""
+                liveRecovery?.cancel()
+                vodFailedPlaybackLines.clear()
+                if (mediaItems.firstOrNull()?.mediaMetadata?.extras?.getString("domain") == "live") liveRoutes()
+                val previousChange = pendingMediaChange
+                pendingMediaJob?.cancel()
+                pendingMediaChange = change
+                previousChange?.applied?.complete(Unit)
+                val result = com.google.common.util.concurrent.SettableFuture.create<MutableList<MediaItem>>()
+                val job = scope.launch {
+                    try {
+                        val resolved = mutableListOf<MediaItem>()
+                        // Start the selected episode without waiting for the next source parser.
+                        // onEvents prefetches the following episode once current playback is ready.
+                        val startupItems = if (mediaItems.firstOrNull()?.mediaMetadata?.extras?.getString("domain") == "vod") mediaItems.take(1) else mediaItems
+                        for ((index, item) in startupItems.withIndex()) {
+                            try { resolved += resolveItem(item) }
+                            catch (e: Exception) {
+                                if (index == 0 || e is CancellationException && e !is TimeoutCancellationException) throw e
+                                val first = resolved.first()
+                                failedNext = first.mediaId
+                                resolved[0] = nextFailureNotice(first)
+                            }
+                        }
+                        change.expected = resolved.map { it.mediaId to it.localConfiguration?.uri.toString() }
+                        result.set(resolved)
+                    }
+                    catch (e: Exception) {
+                        if (e is CancellationException && e !is TimeoutCancellationException) result.cancel(false)
+                        else {
+                            val errMsg = (e as? SourcePlaybackFailure)?.message ?: "PLAYER_CONTENT · 来源播放任务处理失败，请重试或更换线路"
+                            android.util.Log.w("FreedeskPlayback", "session add fail cause=${e.javaClass.simpleName} msg=$errMsg")
+                            session.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED, errMsg))
+                            // Replacing with an empty result prevents queued prepare/play
+                            // commands from resuming the previous content on failure.
+                            change.expected = emptyList()
+                            result.set(mutableListOf())
+                        }
+                    }
+                }
+                pendingMediaJob = job
+                result.addListener({ if (result.isCancelled) {
+                    job.cancel()
+                    scope.launch { if (pendingMediaChange === change) pendingMediaChange = null; change.applied.complete(Unit) }
+                } }, com.google.common.util.concurrent.MoreExecutors.directExecutor())
+                return result
+            }
+            override fun onConnectAsync(session: MediaSession, controller: MediaSession.ControllerInfo): ListenableFuture<MediaSession.ConnectionResult> {
+                val result = MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller).build()
+                return Futures.immediateFuture(MediaSession.ConnectionResult.AcceptedResultBuilder(session, controller)
+                    .setAvailableSessionCommands(result.availableSessionCommands.buildUpon().apply {
+                        if (controller.packageName == packageName) {
+                            add(SessionCommand(ENQUEUE_MUSIC, Bundle.EMPTY)); add(SessionCommand(RESTORE_MUSIC, Bundle.EMPTY))
+                            add(SessionCommand(PLAYBACK_DIAGNOSTICS, Bundle.EMPTY))
+                            add(SessionCommand(STOP_VIDEO_PLAYBACK, Bundle.EMPTY))
+                            add(SessionCommand(PREFETCH_PLAYBACK, Bundle.EMPTY))
+                            add(SessionCommand(EDIT_MUSIC_QUEUE, Bundle.EMPTY))
+                            add(SessionCommand(LIVE_ROUTE_ACTION, Bundle.EMPTY))
+                            add(SessionCommand(MUSIC_EQUALIZER_STATUS, Bundle.EMPTY)); add(SessionCommand(MUSIC_EQUALIZER_SET, Bundle.EMPTY))
+                        }
+                    }.build()).setAvailablePlayerCommands(result.availablePlayerCommands).build())
+            }
+            override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
+                if (command.customAction !in setOf(ENQUEUE_MUSIC, RESTORE_MUSIC, PLAYBACK_DIAGNOSTICS, STOP_VIDEO_PLAYBACK, PREFETCH_PLAYBACK, EDIT_MUSIC_QUEUE, MUSIC_EQUALIZER_STATUS, MUSIC_EQUALIZER_SET, LIVE_ROUTE_ACTION) || controller.packageName != packageName)
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED))
+                if (command.customAction == PREFETCH_PLAYBACK) {
+                    scope.launch(Dispatchers.IO) {
+                        var ownedKey: String? = null
+                        var ownedDeferred: CompletableDeferred<ResolvedPlayback?>? = null
+                        try {
+                            val sourceId = args.getString("sourceId").orEmpty()
+                            val episodeUrl = args.getString("episodeUrl").orEmpty()
+                            val episodeName = args.getString("episodeName").orEmpty()
+                            val lineName = args.getString("line").orEmpty()
+                            if (episodeUrl.startsWith("http://") || episodeUrl.startsWith("https://")) HostHttp.prefetchDns(episodeUrl)
+                            val source = store.source(sourceId)?.also { cachedSources.put(it.id, it) }
+                                ?.takeIf { it.enabled && it.supported && it.kind in setOf(3, 4) } ?: return@launch
+                            if (shouldSkipAutoPrefetchPlayback(source, lineName, episodeUrl)) return@launch
+                            val key = stableId(source.id, source.configDigest, lineName, episodeUrl)
+                            val existing = prefetchedPlayback.get(key)
+                            if (existing != null && existing.digest == source.configDigest &&
+                                android.os.SystemClock.elapsedRealtime() - existing.at in 0..45_000L) return@launch
+                            val deferred = CompletableDeferred<ResolvedPlayback?>()
+                            if (inFlightPrefetch.putIfAbsent(key, deferred) != null) return@launch
+                            ownedKey = key
+                            ownedDeferred = deferred
+                            val resolved = withTimeout(12_000) {
+                                CatalogRepository(this@PlaybackService).resolve(source, Episode(episodeName, episodeUrl), lineName)
+                            }
+                            prefetchedPlayback.put(key, PrefetchedResolve(resolved, source.configDigest, android.os.SystemClock.elapsedRealtime()))
+                            HostHttp.prefetchDns(resolved.url)
+                            deferred.complete(resolved)
+                        } catch (_: Throwable) {
+                            ownedDeferred?.complete(null)
+                        } finally {
+                            ownedKey?.let { key -> inFlightPrefetch.remove(key, ownedDeferred) }
+                            ownedDeferred?.complete(null)
+                        }
+                    }
+                    return Futures.immediateFuture(SessionResult(SessionResult.RESULT_SUCCESS))
+                }
+                val result = com.google.common.util.concurrent.SettableFuture.create<SessionResult>()
+                scope.launch {
+                    try {
+                        musicReady.await()
+                        if (command.customAction == STOP_VIDEO_PLAYBACK) {
+                            // 退出播放必须立即响应：立刻取消卡住的慢解析任务，绝不死等 awaitNativeMediaChange()。
+                            pendingMediaJob?.cancel(); pendingMediaJob = null
+                            nextJob?.cancel(); nextJob = null; pendingNext = ""; failedNext = ""; withoutNext = ""
+                            liveRecovery?.cancel()
+                            pendingMediaChange?.let { change ->
+                                pendingMediaChange = null
+                                change.applied.complete(Unit)
+                            }
+                            val item = player.currentMediaItem
+                            val requestedId = args.getString("itemId").orEmpty()
+                            val itemDomain = item?.mediaMetadata?.extras?.getString("domain").orEmpty()
+                            if (item != null && itemDomain == "music") {
+                                // 已切换至音乐队列时避免误停音乐，仍立刻放行界面退出。
+                                result.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                                return@launch
+                            }
+                            if (item != null && (requestedId.isBlank() || item.mediaId == requestedId) && itemDomain in setOf("vod", "live")) {
+                                val checkpoint = capturePosition(player, item)
+                                videoExitQueued = true
+                                queuePositionWrite(StopVideo(checkpoint, PlaybackRestoreStore.captureTime()))
+                            }
+                            player.pause()
+                            player.stop()
+                            player.clearMediaItems()
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                            return@launch
+                        }
+                        if (command.customAction !in setOf(PLAYBACK_DIAGNOSTICS, MUSIC_EQUALIZER_STATUS, MUSIC_EQUALIZER_SET)) awaitNativeMediaChange()
+                        if (command.customAction == LIVE_ROUTE_ACTION) {
+                            val message = liveRouting?.action(args.getString("channel").orEmpty(), args.getString("routes").orEmpty(),
+                                args.getString("operation").orEmpty(), args.getString("value").orEmpty(), args)
+                                ?: "请先选择并播放该频道"
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply { putString("message", message) }))
+                            return@launch
+                        }
+                        if (command.customAction in setOf(MUSIC_EQUALIZER_STATUS, MUSIC_EQUALIZER_SET)) {
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS,
+                                if (command.customAction == MUSIC_EQUALIZER_SET) equalizer.command(args) else equalizer.status()))
+                            return@launch
+                        }
+                        if (command.customAction == EDIT_MUSIC_QUEUE) {
+                            require(domain == "music" && player.mediaItemCount > 0) { "当前没有可编辑的音乐队列" }
+                            val id = args.getString("id").orEmpty()
+                            require(id.length <= 128) { "队列项标识无效" }
+                            fun ids() = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }
+                            val index = ids().indexOf(id)
+                            when (args.getString("operation")) {
+                                "clear-all" -> { player.pause(); player.stop(); player.clearMediaItems() }
+                                "clear-waiting" -> {
+                                    val current = player.currentMediaItem?.mediaId
+                                    for (i in player.mediaItemCount - 1 downTo 0) if (player.getMediaItemAt(i).mediaId != current) player.removeMediaItem(i)
+                                }
+                                else -> {
+                                    require(index >= 0) { "该队列项已经移除，请重新选择" }
+                                    when (args.getString("operation")) {
+                                        "play" -> { player.seekToDefaultPosition(index); player.prepare(); player.play() }
+                                        "next" -> if (index != player.currentMediaItemIndex) {
+                                            player.moveMediaItem(index, if (index < player.currentMediaItemIndex) player.currentMediaItemIndex else player.currentMediaItemIndex + 1)
+                                            musicPlayer.playNext(id)
+                                        }
+                                        "remove" -> removeSong(id)
+                                        "defer", "cancel-defer" -> {
+                                            val item = player.getMediaItemAt(index)
+                                            val metadata = item.mediaMetadata.buildUpon().setExtras(Bundle(item.mediaMetadata.extras).apply {
+                                                putBoolean("removeAfterPlay", args.getString("operation") == "defer")
+                                            }).build()
+                                            player.replaceMediaItem(index, item.buildUpon().setMediaMetadata(metadata).build())
+                                        }
+                                        "duplicate" -> {
+                                            require(player.mediaItemCount < 5000) { "队列最多 5000 项" }
+                                            val item = player.getMediaItemAt(index)
+                                            player.addMediaItem(item.buildUpon().setMediaId(java.util.UUID.randomUUID().toString())
+                                                .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(Bundle(item.mediaMetadata.extras).apply { remove("removeAfterPlay") }).build()).build())
+                                        }
+                                        "move" -> {
+                                            require(args.getStringArrayList("expected") == ids()) { "队列已经改变，请重新移动" }
+                                            val target = args.getInt("target", -1)
+                                            require(target in 0 until player.mediaItemCount) { "移动位置无效" }
+                                            player.moveMediaItem(index, target)
+                                        }
+                                        else -> error("未知队列操作")
+                                    }
+                                }
+                            }
+                            saveMusicQueue()
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS)); return@launch
+                        }
+                        if (command.customAction == PLAYBACK_DIAGNOSTICS) {
+                            val current = player.currentMediaItem
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS, Bundle().apply {
+                                putString("nativeMediaId", current?.mediaId.orEmpty())
+                                putAll(loadTiming.snapshot(current?.mediaId.orEmpty()))
+                                val hasSelectedAudio = player.currentTracks.groups.any { it.type == C.TRACK_TYPE_AUDIO && it.isSelected }
+                                val input = audioInput.takeIf { hasSelectedAudio && audioInputId == current?.mediaId && player.playbackState != Player.STATE_IDLE }
+                                putBoolean("audioInputKnown", input != null)
+                                if (input != null) {
+                                    putString("audioInputMime", input.sampleMimeType); putString("audioInputCodecs", input.codecs)
+                                    putInt("audioInputSampleRate", input.sampleRate); putInt("audioInputChannels", input.channelCount); putInt("audioInputEncoding", input.pcmEncoding)
+                                }
+                                val output = audioOutput.takeIf { hasSelectedAudio && player.playbackState != Player.STATE_IDLE && current != null }
+                                putBoolean("audioOutputKnown", output != null)
+                                putInt("audioTrackInitializations", audioTrackInitializations); putInt("audioTrackReleases", audioTrackReleases)
+                                putString("audioDecoder", if (!hasSelectedAudio || player.playbackState == Player.STATE_IDLE) "" else audioDecoder)
+                                if (output != null) {
+                                    putInt("audioOutputSampleRate", output.sampleRate); putInt("audioOutputChannels", if (output.channelConfig > 1) Integer.bitCount(output.channelConfig) else -1)
+                                    putInt("audioOutputEncoding", output.encoding); putInt("audioOutputBufferBytes", output.bufferSize)
+                                    putBoolean("audioOutputOffload", output.offload); putBoolean("audioOutputTunneling", output.tunneling)
+                                }
+                                putLong("videoFrames", videoFrames.get()); putLong("nativePositionMs", player.currentPosition)
+                                putString("firstFrameMediaId", renderedMediaId); putLong("firstFrameElapsedRealtimeMs", renderedAt)
+                                putInt("nativeState", player.playbackState); putBoolean("nativePlaying", player.isPlaying)
+                                putBoolean("nativePlayWhenReady", player.playWhenReady)
+                                putString("nativeRequest", current?.mediaMetadata?.extras?.getString("liveRequest") ?: current?.mediaId)
+                                putInt("liveUrlsTried", liveRouting?.attemptCount ?: 0); putInt("liveWindowResets", liveWindowRecoveries.size)
+                                putInt("surfaceWidth", player.surfaceSize.width); putInt("surfaceHeight", player.surfaceSize.height)
+                            }))
+                            return@launch
+                        }
+                        if (command.customAction == RESTORE_MUSIC) {
+                            val saved = savedMusic ?: error("暂无音乐队列")
+                            require(saved.queue.isNotEmpty()) { "暂无音乐队列" }
+                            if (player.currentMediaItem?.mediaMetadata?.extras?.getString("domain") != "music") {
+                                restoring = true
+                                try {
+                                    player.pause()
+                                    domain = "music"
+                                    player.setMediaItems(saved.queue.map { playbackItem(it.media, it.episode, it.line, it.id, it.removeAfterPlay) }, saved.queue.indexOfFirst { it.id == saved.currentId }.coerceAtLeast(0), saved.position)
+                                    player.repeatMode = saved.repeatMode; player.shuffleModeEnabled = saved.shuffle
+                                    musicPlayer.restoreNavigation(saved.navigation)
+                                } finally { restoring = false }
+                                saveMusicQueue()
+                            }
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                            return@launch
+                        }
+                        val json = args.getString("songs").orEmpty()
+                        require(json.length <= 128 * 1024) { "本次队列数据过大，请改选较小目录" }
+                        val rows = org.json.JSONArray(json)
+                        require(rows.length() in 1..5000) { "请选择包含音频的目录" }
+                        val additions = (0 until rows.length()).map { index ->
+                            val media = Media.from(rows.getJSONObject(index))
+                            val line = media.lines.single()
+                            val episode = line.episodes.single()
+                            require(media.domain == "music" && isMusicPlaybackUrl(episode.url)) { "无效的音乐地址" }
+                            QueuedSong(java.util.UUID.randomUUID().toString(), media, episode, line.name)
+                        }
+                        val liveMusic = player.currentMediaItem?.mediaMetadata?.extras?.getString("domain") == "music"
+                        if (liveMusic) {
+                            require(player.mediaItemCount + additions.size <= 5000) { "队列最多 5000 项" }
+                            player.addMediaItems(additions.map { playbackItem(it.media, it.episode, it.line, it.id, it.removeAfterPlay) })
+                            saveMusicQueue()
+                        } else {
+                            val previous = savedMusic ?: MusicSessionState(emptyList(), "", 0, Player.REPEAT_MODE_OFF, false)
+                            require(previous.queue.size + additions.size <= 5000) { "队列最多 5000 项" }
+                            val next = previous.copy(queue = previous.queue + additions,
+                                currentId = previous.currentId.ifBlank { additions.first().id })
+                            savedMusic = next
+                            snapshots.trySend(MusicCheckpoint(next, PlaybackRestoreStore.captureTime()))
+                            if (player.mediaItemCount == 0) {
+                                player.setMediaItems(next.queue.map { playbackItem(it.media, it.episode, it.line, it.id, it.removeAfterPlay) },
+                                    next.queue.indexOfFirst { it.id == next.currentId }.coerceAtLeast(0), next.position)
+                                player.playWhenReady = false
+                            }
+                        }
+                        result.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                    } catch (e: Exception) {
+                        result.set(SessionResult(SessionResult.RESULT_ERROR_BAD_VALUE, Bundle().apply { putString("message", e.message?.take(150) ?: "加入队列失败") }))
+                    }
+                }
+                return result
+            }
+        }).build()
+        persistenceJobs += persistenceScope.launch {
+            for (checkpoint in snapshots) runCatching {
+                store.saveMusicSession(checkpoint.state)
+                PlaybackRestoreStore.saveLastDomain(this@PlaybackService, "music", checkpoint.savedAt)
+            }
+                .onFailure { android.util.Log.e("FreedeskMusic", "Queue persistence failed", it) }
+        }
+        persistenceJobs += persistenceScope.launch {
+            var savedVideo: SavedVideoCheckpoint? = null
+            for (signal in positionWriteSignal) while (true) {
+                val write = synchronized(pendingPositionWrites) { pendingPositionWrites.removeFirstOrNull() } ?: break
+                runCatching {
+                    when (write) {
+                        is PositionCheckpoint -> {
+                            val media = readPlaybackMedia(write.payload)
+                            if (media.domain != "vod" && media.domain != "live") {
+                                store.saveHistory(media, write.episode.name, write.position, write.duration, write.line)
+                                return@runCatching
+                            }
+                            val historyRevision = store.personalDataChanges.value.history
+                            val sourceRevision = store.sourceDataVersion
+                            val saved = savedVideo
+                            val alreadySaved = saved != null && saved.historyRevision == historyRevision &&
+                                saved.sourceRevision == sourceRevision && saved.value.isSameState(write, media.domain == "live") &&
+                                saved.snapshot.fresh(write.savedAt) &&
+                                PlaybackRestoreStore.lastDomain(this@PlaybackService) == media.domain
+                            if (!alreadySaved) {
+                                val snapshot = restoreSnapshot(write, media, saved) ?: return@runCatching
+                                store.saveHistory(media, snapshot.episodeName, snapshot.position, write.duration.coerceAtLeast(0), snapshot.lineName)
+                                val sourceId = media.sourceId
+                                val digest = if (sourceId in setOf("local", "nas", "webdav")) "" else store.source(sourceId)?.configDigest.orEmpty()
+                                if (PlaybackRestoreStore.saveSnapshot(this@PlaybackService, snapshot.copy(sourceDigest = digest))) {
+                                    // Exactly one history revision belongs to this write. Concurrent edits force a recheck.
+                                    savedVideo = SavedVideoCheckpoint(write, snapshot, historyRevision + 1, sourceRevision)
+                                }
+                            }
+                        }
+                        is StopVideo -> try {
+                            val saved = savedVideo
+                            savedVideo = null
+                            val checkpoint = write.checkpoint ?: return@runCatching
+                            val media = readPlaybackMedia(checkpoint.payload)
+                            val snapshot = restoreSnapshot(checkpoint, media, saved) ?: return@runCatching
+                            store.saveHistory(media, snapshot.episodeName, snapshot.position, checkpoint.duration.coerceAtLeast(0), snapshot.lineName)
+                        } finally {
+                            check(PlaybackRestoreStore.clearSession(this@PlaybackService, write.stoppedAt)) { "Could not persist playback stop" }
+                        }
+                    }
+                }.onFailure { android.util.Log.e("FreedeskPlayback", "Video session persistence failed", it) }
+            }
+        }
+        fun recoverLive(resetWindow: Boolean, stalled: Boolean = false, denied: Boolean = false) {
+            val item = player.currentMediaItem ?: return
+            val extras = item.mediaMetadata.extras ?: return
+            if (extras.getString("domain") != "live" || !player.playWhenReady) return
+            val request = extras.getString("liveRequest") ?: item.mediaId
+            if (request != liveRequest) { liveRequest = request; liveWindowRecoveries.clear() }
+            val url = item.localConfiguration?.uri?.toString().orEmpty()
+            fun notice(text: String) {
+                val metadata = item.mediaMetadata.buildUpon().setSubtitle(text).setExtras(Bundle(extras).apply { putString("liveNotice", text) }).build()
+                player.replaceMediaItem(player.currentMediaItemIndex, item.buildUpon().setMediaMetadata(metadata).build())
+            }
+            val routes = liveRoutes()
+            routes.observe(item)
+            if (liveRecovery?.isActive == true) return
+            liveRecovery = scope.launch {
+                val valid = routes.validCurrent(item.mediaId)
+                if (player.currentMediaItem?.mediaId != item.mediaId || !player.playWhenReady) return@launch
+                if (stalled && player.playbackState != Player.STATE_BUFFERING) return@launch
+                if (valid && !denied && resetWindow && routes.canResetWindow(item, stalled) && liveWindowRecoveries.add(url)) {
+                    if (stalled) { notice("直播缓冲超时，正在重新定位直播窗口（本线路限一次）"); player.stop() }
+                    player.seekToDefaultPosition(); player.prepare()
+                    return@launch
+                }
+                val fallback = if (valid) routes.fallback(item, denied) else null
+                if (fallback != null) { player.setMediaItem(fallback); player.prepare() }
+                else if (stalled) {
+                    val reason = if (valid) LiveRouting.state.value?.takeIf { it.itemId == item.mediaId }?.message
+                        else "直播来源已变化 · 请重新选择频道"
+                    notice(reason ?: "直播未能自动恢复 · 请查看线路或重试")
+                    player.pause(); player.stop()
+                }
+            }
+        }
+        player.addListener(object : Player.Listener {
+            override fun onAudioSessionIdChanged(audioSessionId: Int) { equalizer.attach(audioSessionId) }
+            override fun onPositionDiscontinuity(oldPosition: Player.PositionInfo, newPosition: Player.PositionInfo, reason: Int) {
+                val old = oldPosition.mediaItem
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && old?.mediaMetadata?.extras?.getBoolean("removeAfterPlay") == true) removeSong(old.mediaId)
+                if (reason == Player.DISCONTINUITY_REASON_AUTO_TRANSITION && old?.mediaMetadata?.extras?.getString("domain") == "music") musicPlayer.finishQueuedNext()
+            }
+            override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_ENDED) player.currentMediaItem?.takeIf { it.mediaMetadata.extras?.getBoolean("removeAfterPlay") == true }?.let { removeSong(it.mediaId) }
+            }
+            override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+                vodRecoveryJob?.cancel()
+                vodRecoveryJob = null
+                if (downgradedMediaId.isNotBlank() && mediaItem?.mediaId != downgradedMediaId) {
+                    downgradedMediaId = ""
+                    selector.parameters = selector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_VIDEO).clearVideoSizeConstraints().setMaxVideoBitrate(Int.MAX_VALUE).setExceedVideoConstraintsIfNecessary(true).setPreferredVideoMimeTypes().build()
+                }
+            }
+            override fun onPlayerError(error: androidx.media3.common.PlaybackException) {
+                val currentItem = player.currentMediaItem
+                val currentId = currentItem?.mediaId.orEmpty()
+                val itemDomain = currentItem?.mediaMetadata?.extras?.getString("domain").orEmpty()
+                val unrecognizedContainer = error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED ||
+                    generateSequence<Throwable>(error) { it.cause }.take(8).any {
+                        it is androidx.media3.exoplayer.source.UnrecognizedInputFormatException
+                    }
+                if (unrecognizedContainer && currentItem != null && currentId.isNotBlank() &&
+                    itemDomain in setOf("vod", "live")
+                ) {
+                    val stage = if (containerFallbackMediaId == currentId) containerFallbackStage else 0
+                    val currentMime = currentItem.localConfiguration?.mimeType.orEmpty()
+                    val nextMime = when {
+                        stage == 0 && currentMime.isBlank() -> "application/x-mpegURL"
+                        stage <= 1 && currentMime != "application/dash+xml" &&
+                            (stage == 1 || currentMime.isBlank()) -> "application/dash+xml"
+                        else -> ""
+                    }
+                    val index = player.currentMediaItemIndex
+                    if (nextMime.isNotBlank() && index in 0 until player.mediaItemCount) {
+                        containerFallbackMediaId = currentId
+                        containerFallbackStage = if (nextMime == "application/x-mpegURL") 1 else 2
+                        val fallbackItem = currentItem.buildUpon().setMimeType(nextMime).build()
+                        android.util.Log.i("FreedeskPlayback", "unrecognized container; retrying mime=$nextMime stage=$containerFallbackStage mediaId=${currentId.take(12)}")
+                        // Media3 replaceMediaItem() 在 URI 未变时会命中 ProgressiveMediaSource.canUpdateMediaItem() 复用旧源，
+                        // 必须通过 setMediaItems 重建队列以强制创建 HlsMediaSource / DashMediaSource。
+                        val rebuiltQueue = (0 until player.mediaItemCount).map { pos ->
+                            if (pos == index) fallbackItem else player.getMediaItemAt(pos)
+                        }
+                        player.setMediaItems(rebuiltQueue, index, C.TIME_UNSET)
+                        player.prepare()
+                        player.play()
+                        return
+                    }
+                }
+                val lowerSupported = player.currentTracks.groups.filter { it.type == C.TRACK_TYPE_VIDEO }.flatMap { group ->
+                    (0 until group.length).filter { index ->
+                        val format = group.getTrackFormat(index)
+                        group.isTrackSupported(index) && format.width in 1..1920 && format.height in 1..1080 &&
+                            format.colorInfo?.colorTransfer !in setOf(C.COLOR_TRANSFER_ST2084, C.COLOR_TRANSFER_HLG)
+                    }.map { group to it }
+                }.maxByOrNull { (group, index) -> group.getTrackFormat(index).let { it.width * it.height } }
+                if (error.errorCode in 4000..4999 && error is androidx.media3.exoplayer.ExoPlaybackException && error.rendererFormat?.sampleMimeType?.startsWith("video/") == true && currentId.isNotBlank() && downgradedMediaId != currentId && lowerSupported != null &&
+                    itemDomain == "vod") {
+                    downgradedMediaId = currentId
+                    selector.parameters = selector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_VIDEO)
+                        .setOverrideForType(androidx.media3.common.TrackSelectionOverride(lowerSupported.first.mediaTrackGroup, listOf(lowerSupported.second)))
+                        .setMaxVideoSize(1920, 1080).setMaxVideoBitrate(12_000_000).setExceedVideoConstraintsIfNecessary(false)
+                        .setPreferredVideoMimeTypes("video/avc").build()
+                    player.prepare()
+                    return
+                }
+                // 点播（VOD）网络/HTTP/代理瞬断或签名过期：自动原位重连 + 静默重新解析续播（最多 2 次）。
+                val httpStatus = liveHttpStatus(error)
+                val unresolvableHost = generateSequence<Throwable>(error) { it.cause }.take(8).any { it is java.net.UnknownHostException }
+                val startupLineFallbackEligible = shouldTriggerVodStartupLineFallback(
+                    errorCode = error.errorCode,
+                    unrecognizedContainer = unrecognizedContainer,
+                    httpStatus = httpStatus,
+                    unresolvableHost = unresolvableHost,
+                )
+                val hasStartupFallbackLines = player.currentPosition <= 0L && unresolvableHost &&
+                    currentItem?.mediaMetadata?.extras?.getString("media")
+                        ?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                        ?.let { it.lines.size > 1 } == true
+                if (itemDomain == "vod" && currentItem != null && player.playWhenReady &&
+                    error.errorCode in 2000..2999 && httpStatus !in setOf(401, 403) && !hasStartupFallbackLines
+                ) {
+                    val attempts = vodAutoReconnectAttempts.compute(currentId) { _, prev -> (prev ?: 0) + 1 } ?: 1
+                    if (attempts <= 2) {
+                        val savedPos = player.currentPosition.coerceAtLeast(0L)
+                        val index = player.currentMediaItemIndex
+                        android.util.Log.w("FreedeskPlayback", "vod network error code=${error.errorCodeName} attempt=$attempts/2 pos=$savedPos")
+                        if (attempts == 1 && httpStatus == null) {
+                            if (savedPos > 0L) player.seekTo(savedPos)
+                            player.prepare()
+                            player.play()
+                            return
+                        }
+                        if (vodRecoveryJob?.isActive != true) {
+                            val extras = currentItem.mediaMetadata.extras
+                            val payload = extras?.getString("media")
+                            val rawEpisode = originalEpisode(currentItem)
+                            val lineName = extras?.getString("line").orEmpty()
+                            vodRecoveryJob = scope.launch {
+                                try {
+                                    delay(if (attempts == 1) 400L else 800L)
+                                    val sourceMedia = payload?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                                    val rebuilt = if (sourceMedia != null) {
+                                        resolveItem(buildPlaybackItem(sourceMedia, rawEpisode, lineName, payload), sourceMedia)
+                                    } else currentItem
+                                    if (player.currentMediaItem?.mediaId != currentId) return@launch
+                                    val noticedExtras = Bundle(rebuilt.mediaMetadata.extras ?: Bundle()).apply {
+                                        putString("nextNotice", "网络波动，已自动重连续播")
+                                    }
+                                    val updated = rebuilt.buildUpon()
+                                        .setMediaMetadata(rebuilt.mediaMetadata.buildUpon().setExtras(noticedExtras).build())
+                                        .build()
+                                    if (index in 0 until player.mediaItemCount && player.getMediaItemAt(index).mediaId == currentId) {
+                                        player.replaceMediaItem(index, updated)
+                                    } else {
+                                        player.setMediaItem(updated, savedPos)
+                                    }
+                                    if (savedPos > 0L) player.seekTo(savedPos)
+                                    player.prepare()
+                                    player.play()
+                                    return@launch
+                                } catch (err: CancellationException) {
+                                    throw err
+                                } catch (_: Throwable) {
+                                    // 静默重连失败则回落下方标准错误上报。
+                                }
+                            }
+                            return
+                        }
+                    }
+                }
+                // 点播（VOD）首帧即遇到不可解封装/畸形清单载荷、失效域名或 401/403/404/410 拒访：
+                // 若同影片还有未尝试过的备用线路，自动切换至下一条可用线路（优先直连线、跨网盘去重）实现一点即播。
+                if (itemDomain == "vod" && currentItem != null && player.playWhenReady &&
+                    player.currentPosition <= 0L && vodRecoveryJob?.isActive != true &&
+                    startupLineFallbackEligible
+                ) {
+                    val extras = currentItem.mediaMetadata.extras
+                    val payload = extras?.getString("media")
+                    val rawEpisode = originalEpisode(currentItem)
+                    val lineName = extras?.getString("line").orEmpty()
+                    val sourceMedia = payload?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                    if (sourceMedia != null && sourceMedia.lines.size > 1) {
+                        val tried = vodFailedPlaybackLines.computeIfAbsent(sourceMedia.id) { java.util.Collections.synchronizedSet(mutableSetOf()) }
+                        tried.add(lineName)
+                        val candidates = prioritizeVodFallbackLines(sourceMedia, lineName, rawEpisode, triedLines = tried, maxCandidates = 2)
+                        if (candidates.isNotEmpty() && tried.size <= 3) {
+                            val index = player.currentMediaItemIndex
+                            vodRecoveryJob = scope.launch {
+                                for ((altLine, altEp) in candidates) {
+                                    tried.add(altLine)
+                                    val rebuilt = runCatching {
+                                        resolveItem(buildPlaybackItem(sourceMedia, altEp, altLine, payload), sourceMedia)
+                                    }.getOrNull() ?: continue
+                                    if (player.currentMediaItem?.mediaId != currentId) return@launch
+                                    val noticedExtras = Bundle(rebuilt.mediaMetadata.extras ?: Bundle()).apply {
+                                        putString("nextNotice", "原线路「$lineName」无法播放，已自动切换至「$altLine」")
+                                    }
+                                    val updated = rebuilt.buildUpon()
+                                        .setMediaMetadata(rebuilt.mediaMetadata.buildUpon().setExtras(noticedExtras).build())
+                                        .build()
+                                    android.util.Log.i("FreedeskPlayback", "vod startup line fallback from=$lineName to=$altLine mediaId=${currentId.take(12)}")
+                                    if (index in 0 until player.mediaItemCount && player.getMediaItemAt(index).mediaId == currentId) {
+                                        val rebuiltQueue = (0 until player.mediaItemCount).map { pos ->
+                                            if (pos == index) updated else player.getMediaItemAt(pos)
+                                        }
+                                        player.setMediaItems(rebuiltQueue, index, 0L)
+                                    } else {
+                                        player.setMediaItem(updated, 0L)
+                                    }
+                                    player.prepare()
+                                    player.play()
+                                    return@launch
+                                }
+                                // 全部备用线路也无法解析时，如实上报原始错误给播放器页面。
+                                val fallbackStage = when (error.errorCode) {
+                                    in 2000..2999 -> PlaybackFailureStage.MEDIA_HTTP
+                                    in 3000..3999 -> PlaybackFailureStage.MANIFEST
+                                    in 4000..4999 -> PlaybackFailureStage.DECODER
+                                    else -> PlaybackFailureStage.PLAYER
+                                }
+                                session?.let { active -> active.connectedControllers.forEach { controller ->
+                                    active.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED,
+                                        "${fallbackStage.name} · ${fallbackStage.label} · ${error.errorCodeName}"))
+                                } }
+                            }
+                            return
+                        }
+                    }
+                }
+                val stage = when (error.errorCode) {
+                    in 2000..2999 -> PlaybackFailureStage.MEDIA_HTTP
+                    in 3000..3999 -> PlaybackFailureStage.MANIFEST
+                    in 4000..4999 -> PlaybackFailureStage.DECODER
+                    else -> PlaybackFailureStage.PLAYER
+                }
+                session?.let { active -> active.connectedControllers.forEach { controller ->
+                    active.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED,
+                        "${stage.name} · ${stage.label} · ${error.errorCodeName}"))
+                } }
+                recoverLive(error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
+                    denied = httpStatus in setOf(401, 403))
+            }
+            override fun onIsPlayingChanged(isPlaying: Boolean) {
+                if (isPlaying && player.playbackState == Player.STATE_READY) {
+                    player.currentMediaItem?.let { item ->
+                        vodAutoReconnectAttempts.remove(item.mediaId)
+                        item.mediaMetadata.extras?.getString("mediaId")?.takeIf { it.isNotBlank() }?.let { vodFailedPlaybackLines.remove(it) }
+                    }
+                }
+                savePosition()
+            }
+            override fun onEvents(player: Player, events: Player.Events) {
+                val observed = player.currentMediaItem
+                if (nextJob != null && observed?.mediaId != pendingNext) {
+                    nextJob?.cancel(); nextJob = null; pendingNext = ""
+                }
+                if (observed?.mediaMetadata?.extras?.getString("domain") == "live") liveRoutes().observe(observed)
+                else liveRouting?.observe(null)
+                pendingMediaChange?.let { change ->
+                    val expected = change.expected
+                    if (!change.acknowledgementQueued && expected != null && events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION, Player.EVENT_POSITION_DISCONTINUITY)) {
+                        val actual = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).let { item -> item.mediaId to item.localConfiguration?.uri.toString() } }
+                        if (if (expected.isEmpty()) actual.isEmpty() else actual.containsAll(expected)) {
+                            change.acknowledgementQueued = true
+                            // Complete after this native event batch, including queued prepare/play.
+                            mainHandler.post { if (pendingMediaChange === change) pendingMediaChange = null; change.applied.complete(Unit) }
+                        }
+                    }
+                }
+                syncRuntimeLeases()
+                if (player.mediaItemCount == 0 && pendingMediaChange == null && pendingMediaJob?.isActive != true) {
+                    resolvedPlayback.evictAll()
+                    resolvedPlaybackByUrl.evictAll()
+                }
+                if (restoring) return
+                if (player.mediaItemCount == 0) {
+                    if (!videoExitQueued && domain in setOf("vod", "live")) {
+                        queuePositionWrite(StopVideo(null, PlaybackRestoreStore.captureTime()))
+                    }
+                    videoExitQueued = false
+                }
+                if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                        Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_POSITION_DISCONTINUITY,
+                        Player.EVENT_REPEAT_MODE_CHANGED, Player.EVENT_SHUFFLE_MODE_ENABLED_CHANGED)) changed = true
+                if (events.containsAny(Player.EVENT_TIMELINE_CHANGED, Player.EVENT_MEDIA_ITEM_TRANSITION,
+                        Player.EVENT_POSITION_DISCONTINUITY, Player.EVENT_PLAY_WHEN_READY_CHANGED, Player.EVENT_PLAYBACK_STATE_CHANGED)) savePosition()
+                val nextDomain = player.currentMediaItem?.mediaMetadata?.extras?.getString("domain").orEmpty()
+                if (domain == "music" && player.mediaItemCount == 0) saveMusicQueue()
+                if (nextDomain != domain) {
+                    domain = nextDomain
+                    // Playback modes belong to music, never to a video or live stream.
+                    player.repeatMode = if (domain == "music") savedMusic?.repeatMode ?: Player.REPEAT_MODE_OFF else Player.REPEAT_MODE_OFF
+                    player.shuffleModeEnabled = domain == "music" && savedMusic?.shuffle == true
+                    if (domain == "music") savedMusic?.let { saved ->
+                        val ids = (0 until player.mediaItemCount).map { player.getMediaItemAt(it).mediaId }.toSet()
+                        if (ids == saved.queue.map { it.id }.toSet()) musicPlayer.restoreNavigation(saved.navigation)
+                    }
+                }
+                pendingMusicNavigation?.let { navigation ->
+                    pendingMusicNavigation = null
+                    if (domain == "music") musicPlayer.restoreNavigation(navigation)
+                }
+                if (domain == "vod") {
+                    // Keep only the current and next episode: large source payloads must not
+                    // be duplicated into an unbounded MediaSession/Binder playlist.
+                    if (player.currentMediaItemIndex > 0) player.removeMediaItems(0, player.currentMediaItemIndex)
+                    if (player.isPlaying) queueNextEpisode(player)
+                }
+                saveMusicQueue()
+            }
+        })
+        scope.launch {
+            PlaybackPreferences.autoNextRevision.drop(1).collect {
+                if (domain == "vod" && player.currentMediaItem != null) {
+                    if (playbackPreferences[PlaybackPreferences.autoNext]) {
+                        queueNextEpisode(player)
+                    } else {
+                        nextJob?.cancel(); nextJob = null; pendingNext = ""; failedNext = ""; withoutNext = ""
+                        val firstAfterCurrent = player.currentMediaItemIndex + 1
+                        if (player.mediaItemCount > firstAfterCurrent) player.removeMediaItems(firstAfterCurrent, player.mediaItemCount)
+                    }
+                }
+            }
+        }
+        scope.launch {
+            val saved = withContext(Dispatchers.IO) { runCatching { store.musicSession() }.getOrNull() }
+            if (savedMusic == null) savedMusic = saved
+            val lastDomain = PlaybackRestoreStore.lastDomain(this@PlaybackService)
+            if (!changed && lastDomain in setOf("vod", "live")) {
+                val restore = withContext(Dispatchers.IO) {
+                    val snapshot = PlaybackRestoreStore.snapshot(this@PlaybackService)
+                    if (snapshot == null || snapshot.domain != lastDomain || !snapshot.fresh()) return@withContext null
+                    val history = store.history(snapshot.mediaId) ?: return@withContext null
+                    if (history.episode != snapshot.episodeName || history.line != snapshot.lineName) return@withContext null
+                    val media = history.media
+                    if (media.sourceId != snapshot.sourceId || media.domain != snapshot.domain) return@withContext null
+                    var revision = 0
+                    if (media.sourceId !in setOf("local", "nas", "webdav")) {
+                        val source = store.source(media.sourceId) ?: return@withContext null
+                        if (!source.enabled || !source.supported || source.configDigest != snapshot.sourceDigest) return@withContext null
+                        if (snapshot.domain == "live" && source.kind != -1 || snapshot.domain == "vod" && source.kind == -1) return@withContext null
+                        if (snapshot.domain == "live") revision = store.activeRevision(source.origin)
+                    }
+                    val episode = snapshot.episode(media) ?: return@withContext null
+                    val item = restoredPlaybackItem(media, snapshot, episode)
+                    item.mediaMetadata.extras?.getString("media")?.let { playbackDescriptions.put(it, media) }
+                    snapshot to if (snapshot.domain == "live") LiveRouting.bind(item, snapshot.sourceDigest, revision) else item
+                }
+                if (!changed && restore != null) {
+                    restoring = true
+                    try {
+                        val (snapshot, restored) = restore
+                        domain = snapshot.domain
+                        player.setMediaItem(restored,
+                            if (snapshot.domain == "live") 0 else snapshot.position)
+                        player.playWhenReady = false
+                    } finally { restoring = false }
+                } else if (!changed) {
+                    queuePositionWrite(StopVideo(null, PlaybackRestoreStore.captureTime()))
+                }
+            } else if (!changed && lastDomain in setOf("music", "") && saved != null && saved.queue.isNotEmpty()) {
+                restoring = true
+                savedMusic = saved
+                domain = "music"
+                val index = saved.queue.indexOfFirst { it.id == saved.currentId }.coerceAtLeast(0)
+                player.setMediaItems(saved.queue.map { playbackItem(it.media, it.episode, it.line, it.id, it.removeAfterPlay) }, index, saved.position)
+                player.repeatMode = saved.repeatMode
+                player.shuffleModeEnabled = saved.shuffle
+                musicPlayer.restoreNavigation(saved.navigation)
+                // Restore the selection only. Preparing or playing requires a user's command.
+                player.playWhenReady = false
+                restoring = false
+            }
+            musicReady.complete(Unit)
+        }
+        scope.launch { while (isActive) { delay(5000); savePosition(); saveMusicQueue() } }
+        scope.launch {
+            while (isActive) {
+                syncRuntimeLeases()
+                for ((lease, owner) in runtimeLeases.entries.toList()) {
+                    try {
+                        (application as FreedeskApplication).sourceRuntime.call(owner.source, "leaseKeep", JSONObject().put("lease", lease))
+                        leaseFailureCounts.remove(lease)
+                    } catch (failure: CancellationException) {
+                        throw failure
+                    } catch (_: Exception) {
+                        val fails = leaseFailureCounts.compute(lease) { _, prev -> (prev ?: 0) + 1 } ?: 1
+                        if (fails >= 2) {
+                            leaseFailureCounts.remove(lease)
+                            runtimeLeases.remove(lease, owner)
+                        }
+                    }
+                }
+                delay(20_000)
+            }
+        }
+        scope.launch {
+            var bufferingSince = 0L
+            var bufferingItem = ""
+            while (isActive) {
+                delay(1000)
+                liveRouting?.tick()
+                val item = player.currentMediaItem
+                if (item?.mediaMetadata?.extras?.getString("domain") != "live" || !player.playWhenReady || player.playbackState != Player.STATE_BUFFERING) {
+                    bufferingSince = 0; bufferingItem = ""; continue
+                }
+                val now = android.os.SystemClock.elapsedRealtime()
+                if (bufferingSince == 0L || bufferingItem != item.mediaId) { bufferingSince = now; bufferingItem = item.mediaId }
+                val elapsed = now - bufferingSince
+                if (liveRouting?.shouldRecoverStall(item.mediaId, elapsed) ?: (elapsed >= 15_000)) {
+                    recoverLive(resetWindow = true, stalled = true)
+                    bufferingSince = now
+                }
+            }
+        }
+    }
+
+    private fun syncRuntimeLeases() {
+        val player = session?.player ?: return
+        val active = if (player.playbackState == Player.STATE_ENDED || player.playerError != null) emptySet() else
+            (0 until player.mediaItemCount).mapNotNull { resolvedPlayback.get(player.getMediaItemAt(it).mediaId)?.lease?.takeIf(String::isNotBlank) }.toSet()
+        val now = android.os.SystemClock.elapsedRealtime()
+        runtimeLeases.forEach { (lease, owner) ->
+            if (lease in active) owner.used = true
+            else if (owner.used || now - owner.created >= 40_000) {
+                if (runtimeLeases.remove(lease, owner)) (application as FreedeskApplication).sourceRuntime.release(owner.source, lease)
+            }
+        }
+    }
+
+    private fun loadErrorPolicy(live: Boolean) = object : DefaultLoadErrorHandlingPolicy(4) {
+        override fun getRetryDelayMsFor(errorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo): Long {
+            val http = if (live) liveHttpStatus(errorInfo.exception) else null
+            if (http in setOf(401, 403) ||
+                errorInfo.mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && http in setOf(404, 410)) return C.TIME_UNSET
+            val denied = generateSequence<Throwable>(errorInfo.exception) { it.cause }.take(10).any {
+                it is com.hierynomus.mssmb2.SMBApiException && it.statusCode in setOf(0xc000006dL, 0xc0000022L, 0xc000006aL, 0xc0000234L)
+            }
+            return if (denied) C.TIME_UNSET else super.getRetryDelayMsFor(errorInfo)
+        }
+    }
+
+    private fun liveHttpStatus(error: Throwable): Int? = generateSequence(error) { it.cause }.take(10)
+        .filterIsInstance<androidx.media3.datasource.HttpDataSource.InvalidResponseCodeException>().firstOrNull()?.responseCode
+    private data class RawQueuedSong(val id: String, val payload: String, val episodeName: String, val episodeUrl: String, val line: String, val removeAfterPlay: Boolean)
+
+    private fun saveMusicQueue() {
+        val player = session?.player ?: return
+        if (domain != "music") return
+        val rawItems = (0 until player.mediaItemCount).mapNotNull { index ->
+            val item = player.getMediaItemAt(index)
+            val extras = item.mediaMetadata.extras ?: return@mapNotNull null
+            if (extras.getString("domain") != "music") return@mapNotNull null
+            val payload = extras.getString("media") ?: return@mapNotNull null
+            RawQueuedSong(
+                id = item.mediaId,
+                payload = payload,
+                episodeName = extras.getString("episode").orEmpty(),
+                episodeUrl = item.localConfiguration?.uri?.toString().orEmpty(),
+                line = extras.getString("line").orEmpty(),
+                removeAfterPlay = extras.getBoolean("removeAfterPlay"),
+            )
+        }
+        val currentId = player.currentMediaItem?.mediaId.orEmpty()
+        val position = player.currentPosition.coerceAtLeast(0)
+        val repeatMode = player.repeatMode
+        val shuffle = player.shuffleModeEnabled
+        val navigation = musicPlayer.navigationSnapshot()
+        val capturedAt = PlaybackRestoreStore.captureTime()
+        persistenceScope.launch {
+            val queue = rawItems.mapNotNull { raw ->
+                val media = runCatching { Media.from(JSONObject(raw.payload)) }.getOrNull() ?: return@mapNotNull null
+                QueuedSong(raw.id, media, Episode(raw.episodeName, raw.episodeUrl), raw.line, raw.removeAfterPlay)
+            }
+            val snapshot = MusicSessionState(queue, currentId, position, repeatMode, shuffle, navigation)
+            savedMusic = snapshot
+            snapshots.trySend(MusicCheckpoint(snapshot, capturedAt))
+        }
+    }
+    private fun capturePosition(player: Player, item: MediaItem): PositionCheckpoint? {
+        val extras = item.mediaMetadata.extras ?: return null
+        val payload = extras.getString("media") ?: return null
+        return PositionCheckpoint(payload, originalEpisode(item), extras.getString("line").orEmpty(),
+            player.currentPosition, player.duration, item.mediaId, player.isPlaying, PlaybackRestoreStore.captureTime())
+    }
+    private fun savePosition() {
+        val player = session?.player ?: return
+        val item = player.currentMediaItem ?: return
+        if (!videoExitQueued || item.mediaMetadata.extras?.getString("domain") == "music") {
+            capturePosition(player, item)?.let(::queuePositionWrite)
+        }
+    }
+    override fun onGetSession(controllerInfo: MediaSession.ControllerInfo): MediaSession? =
+        if (controllerInfo.packageName == packageName || controllerInfo.isTrusted) session else null
+    override fun onDestroy() {
+        // Read player state on its application thread before releasing it. Do not
+        // block this thread waiting for disk; closing channels drains their last value.
+        savePosition()
+        saveMusicQueue()
+        runtimeLeases.forEach { (lease, owner) -> (application as FreedeskApplication).sourceRuntime.release(owner.source, lease) }
+        runtimeLeases.clear()
+        resolvedPlayback.evictAll()
+        resolvedPlaybackByUrl.evictAll()
+        if (::equalizer.isInitialized) equalizer.close()
+        liveRecovery?.cancel()
+        liveRouting?.close()
+        session?.run { player.release(); release() }
+        session = null
+        scope.cancel()
+        snapshots.close()
+        positionWriteSignal.close()
+        persistenceScope.launch {
+            persistenceJobs.joinAll()
+            persistenceScope.cancel()
+        }
+        super.onDestroy()
+    }
+    internal companion object {
+        internal val playbackStats = PlaybackStats()
+    }
+}
+
+/** Process-wide playback counters for the player info panel; values reset with the process. */
+internal class PlaybackStats {
+    val renderedFrames = java.util.concurrent.atomic.AtomicLong()
+    val droppedFrames = java.util.concurrent.atomic.AtomicLong()
+}
+
+const val ENQUEUE_MUSIC = "com.freedesk.tv.ENQUEUE_MUSIC"
+const val EDIT_MUSIC_QUEUE = "com.freedesk.tv.EDIT_MUSIC_QUEUE"
+const val RESTORE_MUSIC = "com.freedesk.tv.RESTORE_MUSIC"
+const val PLAYBACK_DIAGNOSTICS = "com.freedesk.tv.PLAYBACK_DIAGNOSTICS"
+internal const val STOP_VIDEO_PLAYBACK = "com.freedesk.tv.STOP_VIDEO_PLAYBACK"
+internal const val PREFETCH_PLAYBACK = "com.freedesk.tv.PREFETCH_PLAYBACK"
+const val MUSIC_EQUALIZER_STATUS = "com.freedesk.tv.MUSIC_EQUALIZER_STATUS"
+const val MUSIC_EQUALIZER_SET = "com.freedesk.tv.MUSIC_EQUALIZER_SET"
+internal const val LIVE_ROUTE_ACTION = "com.freedesk.tv.LIVE_ROUTE_ACTION"
+
+internal fun livePlaybackItem(media: Media, episode: Episode, line: String, automatic: Boolean = true): MediaItem {
+    val item = playbackItem(media, episode, line)
+    return item.buildUpon().setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(Bundle(item.mediaMetadata.extras).apply {
+        putBoolean("liveAutoSelect", automatic)
+        putBoolean("liveLocked", !automatic)
+    }).build()).build()
+}
+
+internal fun retryLiveItem(media: Media, episode: Episode, line: String): MediaItem =
+    if (LiveRouting.state.value?.let { it.channelId == media.id && it.locked } == true)
+        livePlaybackItem(media, episode, line, automatic = false)
+    else playbackItem(media, episode, line)
+
+fun playbackItem(media: Media, episode: Episode, line: String = "", queueId: String = java.util.UUID.randomUUID().toString(), removeAfterPlay: Boolean = false, restoredSession: Boolean = false): MediaItem =
+    buildPlaybackItem(media, episode, line, media.json().toString(), queueId, removeAfterPlay, restoredSession)
+
+private fun buildPlaybackItem(media: Media, episode: Episode, line: String, payload: String, queueId: String = java.util.UUID.randomUUID().toString(),
+    removeAfterPlay: Boolean = false, restoredSession: Boolean = false): MediaItem = MediaItem.Builder()
+    .setMediaId(queueId)
+    .setUri(episode.url)
+    .apply { media.segment?.let { segment ->
+        require(media.domain == "music") { "CUE 片段仅可用于音乐" }
+        setClippingConfiguration(MediaItem.ClippingConfiguration.Builder().setStartPositionMs(segment.startMs).setEndPositionMs(segment.endMs).build())
+    } }
+    .setMediaMetadata(MediaMetadata.Builder().setTitle(media.title).setSubtitle(episode.name)
+        .setExtras(Bundle().apply {
+            putString("media", payload)
+            putString("libraryMediaId", media.id)
+            putString("librarySourceId", media.sourceId)
+            putString("episode", episode.name)
+            putString("line", line)
+            putString("domain", media.domain)
+            putBoolean("removeAfterPlay", removeAfterPlay)
+            putBoolean("processRestored", restoredSession)
+        }).build())
+    .build()
+
+internal fun panCloudFamily(lineName: String, episodeUrl: String = ""): String {
+    val combined = "${lineName.lowercase()} ${episodeUrl.lowercase()}"
+    return when {
+        "夸克" in combined || "夸夸" in combined || "誇克" in combined || "誇誇" in combined || "quark" in combined -> "quark"
+        "uc" in combined || "优视" in combined || "优c" in combined -> "uc"
+        "115" in combined -> "115"
+        "百度" in combined || "百毒" in combined || "度盘" in combined || "baidu" in combined -> "baidu"
+        "阿里" in combined || "阿狸" in combined || "ali" in combined -> "ali"
+        "天翼" in combined || "189" in combined || "cloud189" in combined -> "tianyi"
+        "迅雷" in combined || "讯雷" in combined || "讯蕾" in combined || "迅蕾" in combined || "xunlei" in combined -> "xunlei"
+        "移动" in combined || "139" in combined || "caiyun" in combined -> "yidong"
+        "pikpak" in combined -> "pikpak"
+        else -> ""
+    }
+}
+
+/**
+ * 筛选并排优先级的点播备用容灾线路：
+ * 当主线为网盘（含谐音/繁体变体）且失败时，跳过同网盘家族重复线路，优先尝试非网盘直连线路，
+ * 且扫描全量线路避免排在多条网盘线之后的直连播放线（如第 5 条 BD5 播放）被提前截断。
+ */
+internal fun prioritizeVodFallbackLines(
+    media: Media,
+    currentLine: String,
+    currentEpisode: Episode,
+    triedLines: Set<String> = emptySet(),
+    maxCandidates: Int = 4,
+): List<Pair<String, Episode>> {
+    val all = vodFallbackLineCandidates(media, currentLine, currentEpisode, maxCandidates = maxOf(media.lines.size, maxCandidates))
+        .filter { (altLine, _) -> altLine !in triedLines }
+    if (all.isEmpty()) return emptyList()
+    val primaryFamily = panCloudFamily(currentLine, currentEpisode.url)
+    if (primaryFamily.isBlank()) return all.take(maxCandidates)
+    val directLines = mutableListOf<Pair<String, Episode>>()
+    val otherCloudLines = mutableListOf<Pair<String, Episode>>()
+    val seenFamilies = mutableSetOf(primaryFamily)
+    for (entry in all) {
+        val family = panCloudFamily(entry.first, entry.second.url)
+        if (family.isBlank()) {
+            directLines += entry
+        } else if (seenFamilies.add(family)) {
+            otherCloudLines += entry
+        }
+    }
+    return (directLines + otherCloudLines).take(minOf(maxCandidates, 3))
+}
+
+internal fun shouldTriggerVodStartupLineFallback(
+    errorCode: Int,
+    unrecognizedContainer: Boolean,
+    httpStatus: Int?,
+    unresolvableHost: Boolean,
+): Boolean = unrecognizedContainer ||
+    httpStatus in setOf(401, 403, 404, 410) ||
+    unresolvableHost ||
+    errorCode in setOf(
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+    )
+
+/** 4K 网盘原画线路的 playerContent 常需触发网盘转存与 GoProxy 预分配（耗时可达 15–25s），
+ * 详情页静默自动预热反而会长期占满 :sources 线程并触发网盘并发风控，故仅对轻量直链/非网盘源自动预热。 */
+internal fun shouldSkipAutoPrefetchPlayback(source: Source, lineName: String, episodeUrl: String): Boolean {
+    if (source.kind != 3) return false
+    if (panCloudFamily(lineName, episodeUrl).isNotBlank()) return true
+    val lowerLine = lineName.lowercase()
+    val lowerSrc = source.name.lowercase()
+    return "原画" in lowerLine || "网盘" in lowerLine || "4k" in lowerLine ||
+        "4k" in lowerSrc || "原盘" in lowerSrc || episodeUrl.endsWith(".iso", true)
+}
+
+internal data class PlaybackIdentity(val mediaId: String, val sourceId: String, val domain: String)
+
+internal fun playbackIdentity(item: MediaItem?): PlaybackIdentity? {
+    val extras = item?.mediaMetadata?.extras ?: return null
+    val mediaId = extras.getString("libraryMediaId")
+    val sourceId = extras.getString("librarySourceId")
+    val domain = extras.getString("domain")
+    if (mediaId != null && sourceId != null && domain != null) return PlaybackIdentity(mediaId, sourceId, domain)
+    val payload = extras.getString("media") ?: return null
+    return runCatching {
+        val legacy = JSONObject(payload)
+        PlaybackIdentity(legacy.getString("id"), legacy.optString("sourceId"), legacy.optString("domain", "vod"))
+    }.getOrNull()
+}
+
+fun originalEpisode(item: MediaItem?): Episode = Episode(item?.mediaMetadata?.extras?.getString("episode").orEmpty(),
+    item?.mediaMetadata?.extras?.getString("episodeUrl") ?: item?.localConfiguration?.uri?.toString().orEmpty())
+
+private fun nextFailureNotice(item: MediaItem): MediaItem = item.buildUpon().setMediaMetadata(item.mediaMetadata.buildUpon()
+    // MediaMetadata equality ignores extras; publish the visible status in a compared field too.
+    .setSubtitle("${item.mediaMetadata.subtitle?.toString().orEmpty()} · 下一集解析失败")
+    .setExtras(Bundle(item.mediaMetadata.extras).apply { putString("nextNotice", "下一集解析失败，当前集继续播放；可在选集重试") }).build()).build()
+
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+private class RoutingDataSource(private val standard: DataSource, private val smb: DataSource, private val webdav: DataSource) : DataSource {
+    private var selected: DataSource = standard
+    override fun addTransferListener(listener: TransferListener) { standard.addTransferListener(listener); smb.addTransferListener(listener); webdav.addTransferListener(listener) }
+    override fun open(dataSpec: DataSpec): Long {
+        selected = when (dataSpec.uri.scheme) { "smb" -> smb; "webdav+http", "webdav+https" -> webdav; else -> standard }
+        return selected.open(dataSpec)
+    }
+    override fun read(buffer: ByteArray, offset: Int, length: Int) = selected.read(buffer, offset, length)
+    override fun getUri() = selected.uri
+    override fun getResponseHeaders() = selected.responseHeaders
+    override fun close() = selected.close()
+}
+
+

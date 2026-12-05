@@ -1,0 +1,79 @@
+package com.freedesk.tv
+
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.*
+import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.*
+import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.*
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.platform.*
+import androidx.compose.ui.text.TextStyle
+import androidx.compose.ui.text.input.*
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.tv.material3.Text
+
+/** Focusable browsing wrapper; only the explicit editing child opens the IME. */
+@Composable fun InputField(value: String, change: (String) -> Unit, hint: String, modifier: Modifier = Modifier,
+    password: Boolean = false, keyboardType: KeyboardType = KeyboardType.Text, uiScale: Float = 1f,
+    imeAction: ImeAction = ImeAction.Next, onDone: (() -> Unit)? = null) {
+    var editing by remember { mutableStateOf(false) }
+    var focused by remember { mutableStateOf(false) }
+    var returning by remember { mutableStateOf(false) }
+    var nextPending by remember { mutableStateOf(false) }
+    var donePending by remember { mutableStateOf(false) }
+    val completed by rememberUpdatedState(onDone)
+    val browse = remember { FocusRequester() }; val editor = remember { FocusRequester() }
+    val inputMode = LocalInputModeManager.current
+    val manager = LocalFocusManager.current; val keyboard = LocalSoftwareKeyboardController.current
+    var consumeKey by remember { mutableStateOf<Key?>(null) }
+    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    var sawIme by remember { mutableStateOf(false) }
+    fun stop(next: Boolean = false, done: Boolean = false) {
+        keyboard?.hide(); inputMode.requestInputMode(InputMode.Keyboard); nextPending = next; donePending = done; returning = true; editing = false
+    }
+    BackHandler(editing) { stop() }
+    LaunchedEffect(editing, imeVisible) {
+        if (!editing) sawIme = false
+        else if (imeVisible) sawIme = true
+        else if (sawIme) stop()
+    }
+    LaunchedEffect(editing) {
+        if (editing) { editor.requestFocus(); keyboard?.show() }
+        else if (returning) { withFrameNanos { }; browse.requestFocus(); if (nextPending) manager.moveFocus(FocusDirection.Next) else if (donePending) completed?.invoke(); returning = false; nextPending = false; donePending = false }
+    }
+    Box(modifier.focusRequester(browse).onFocusChanged { focused = it.hasFocus }
+        .border(2.dp, if (focused && LocalWindowInfo.current.isWindowFocused) FocusOutline else ControlOutline, RoundedCornerShape(12.dp))
+        .background(Surface, RoundedCornerShape(12.dp))
+        .onPreviewKeyEvent { event ->
+            if (event.key == consumeKey) {
+                if (event.type == KeyEventType.KeyUp) consumeKey = null
+                true
+            } else if (editing && event.key in listOf(Key.Back, Key.Escape)) {
+                consumeKey = event.key; stop(); true
+            } else if (!editing && event.key in listOf(Key.DirectionCenter, Key.Enter, Key.NumPadEnter)) {
+                if (event.type == KeyEventType.KeyUp) editing = true
+                true
+            } else false
+        }
+        .clickable { editing = true }.padding(16.dp)) {
+        if (editing) BasicTextField(value, change, Modifier.fillMaxWidth().focusRequester(editor),
+            cursorBrush = SolidColor(FocusOutline),
+            textStyle = TextStyle(color = Ink, fontSize = maxOf(20f, 20 * uiScale).sp), singleLine = true,
+            visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
+            keyboardOptions = KeyboardOptions(keyboardType = if (password) KeyboardType.Password else keyboardType,
+                autoCorrectEnabled = !password && keyboardType != KeyboardType.Uri, imeAction = imeAction),
+            keyboardActions = KeyboardActions(onNext = { stop(true) }, onDone = { stop(done = true) }, onSearch = { stop(done = true) }),
+            decorationBox = { inner -> Box { if (value.isBlank()) Text(hint, color = Muted, fontSize = 20.sp); inner() } })
+        else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(if (value.isBlank()) hint else if (password) "•".repeat(value.length.coerceAtMost(24)) else value,
+                color = if (value.isBlank()) Muted else Ink, fontSize = 20.sp, maxLines = 2)
+            if (focused) Text("确认编辑 · 返回结束编辑", color = Muted, fontSize = 16.sp)
+        }
+    }
+}

@@ -1,0 +1,19 @@
+TCL n-parameter compatibility assets, vendored unchanged from:
+https://github.com/yuliskov/MediaServiceCore/tree/05feeb7e7889ab0243e9d44cb06bc8a7d3f066b6/youtubeapi/src/main/assets/nsigsolver
+
+polyfill.js and tcl.solver.js: MediaServiceCore MIT license, see LICENSE-MediaServiceCore.txt.
+Local tcl.solver.js changes: enable Meriyah source ranges required by call-site ordering;
+report only the processing phase when conversion fails.
+meriyah 6.1.4: ISC license, see LICENSE-meriyah.txt.
+astring 1.9.0: MIT license, see LICENSE-astring.txt.
+J2V8 6.2.1: Eclipse Public License 1.0, see LICENSE-J2V8-EPL-1.0.html.
+Source: https://github.com/eclipsesource/J2V8 ; unmodified Maven Central artifact
+com.eclipsesource.j2v8:j2v8:6.2.1, SHA-256:
+ad4b56bcc0a01acee2084cebd9fa1fa9fa15c1494792e8c665513c8f09d9ffa4
+Bundled V8: BSD license, see LICENSE-V8.txt; source https://github.com/v8/v8 .
+
+Freedesk uses a short-lived J2V8 6.2.1 runtime, with no network, filesystem or Android host bindings.
+The runtime is closed after each batch. Full player JavaScript is fetched only from the fixed
+YouTube public bootstrap origin and may be cached privately for up to 24 hours, bound to its exact
+public script URL. Extracted n-function code may be kept in private application cache, bound to
+the exact player URL and SHA-256 of the original script. Signed media URLs are never persisted.
