@@ -99,7 +99,11 @@ class SourceRuntimeClient(private val context: Context) {
                     if (pending.isEmpty() && keepAliveCount <= 0) main.postDelayed(idle, IDLE_UNBIND_DELAY_MS)
                 } }
                 if (!bound) {
-                    bound = context.bindService(Intent(context, SourceRuntimeService::class.java), connection, Context.BIND_AUTO_CREATE)
+                    bound = context.bindService(
+                        Intent(context, SourceRuntimeService::class.java),
+                        connection,
+                        Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+                    )
                     if (!bound) failAll("来源进程启动失败")
                 }
                 if (remote != null) send(id)
@@ -117,6 +121,29 @@ class SourceRuntimeClient(private val context: Context) {
             request.sent = true
         } catch (_: Exception) { failAll("来源进程通信失败，请重试", disconnected = true) }
     }
+    /** 首页首帧完成后静默预绑定 :sources 进程，并可选预加载当前仓保护壳/类加载器，消除首次进入 4K 子源时的冷启等待。 */
+    fun warmup(prewarmSource: Source? = null) {
+        main.post {
+            if (!bound) {
+                bound = runCatching {
+                    context.bindService(
+                        Intent(context, SourceRuntimeService::class.java),
+                        connection,
+                        Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+                    )
+                }.getOrDefault(false)
+                if (bound && pending.isEmpty() && keepAliveCount <= 0) {
+                    main.removeCallbacks(idle)
+                    main.postDelayed(idle, IDLE_UNBIND_DELAY_MS)
+                }
+            }
+        }
+        if (prewarmSource != null && prewarmSource.enabled && prewarmSource.runtimeApproved && prewarmSource.kind == 3) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching { call(prewarmSource, "warmup") }
+            }
+        }
+    }
     /** 停留于配置中心/扫码页面期间保活 :sources 代理服务，防止空闲解绑导致局域网配置页断连。 */
     fun acquireKeepAlive(): () -> Unit {
         val released = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -124,7 +151,11 @@ class SourceRuntimeClient(private val context: Context) {
             keepAliveCount += 1
             main.removeCallbacks(idle)
             if (!bound) {
-                bound = context.bindService(Intent(context, SourceRuntimeService::class.java), connection, Context.BIND_AUTO_CREATE)
+                bound = context.bindService(
+                    Intent(context, SourceRuntimeService::class.java),
+                    connection,
+                    Context.BIND_AUTO_CREATE or Context.BIND_IMPORTANT,
+                )
             }
         }
         return {
@@ -147,6 +178,10 @@ class SourceRuntimeClient(private val context: Context) {
             data = Bundle().apply { putString("source", source.json().toString()); putString("operation", "leaseRelease"); putString("args", JSONObject().put("lease", lease).toString()) }
         }) }
     } }
+    fun setPlaybackActive(active: Boolean) { main.post {
+        // 仅通知已连接的 :sources 进程，绝不拉起已退出的进程。
+        runCatching { remote?.send(Message.obtain(null, SourceRuntimeService.PLAYBACK_STATE, if (active) 1 else 0, 0)) }
+    } }
     private fun failAll(message: String, disconnected: Boolean = false) {
         val calls = pending.values.toList(); pending.clear()
         disconnect()
@@ -163,8 +198,8 @@ class SourceRuntimeClient(private val context: Context) {
         bound = false; remote = null
     }
     companion object {
-        private const val IDLE_UNBIND_DELAY_MS = 600_000L
-        private val IDEMPOTENT_OPERATIONS = setOf("home", "category", "detail", "search", "player", "leaseKeep")
+        private const val IDLE_UNBIND_DELAY_MS = 1_800_000L
+        private val IDEMPOTENT_OPERATIONS = setOf("warmup", "home", "category", "detail", "search", "player", "leaseKeep", "proxyInfo")
     }
 }
 

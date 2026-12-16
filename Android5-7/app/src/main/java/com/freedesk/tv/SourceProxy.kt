@@ -29,10 +29,12 @@ class SourceProxy internal constructor(
     private val killGraceMs: Long,
     private val onHardStall: () -> Unit,
     preferredPorts: IntRange = TVBOX_PROXY_PORT_RANGE,
+    private val hasExternalActivePlayback: () -> Boolean = { false },
 ) : AutoCloseable {
     constructor(
         invoke: (Source, Map<String, String>) -> Array<*>,
         directInvoke: ((Map<String, String>) -> Array<*>?)? = null,
+        hasExternalActivePlayback: () -> Boolean = { false },
     ) : this(
         invoke = invoke,
         directInvoke = directInvoke,
@@ -40,8 +42,12 @@ class SourceProxy internal constructor(
         leaseTtlMs = TTL,
         stallTimeoutMs = STALL_TIMEOUT_MS,
         killGraceMs = KILL_GRACE_MS,
-        onHardStall = { Process.killProcess(Process.myPid()) },
+        // 单连接停滞不再暴力杀掉整个 :sources 进程，避免冲毁同仓保护壳与已连接的 4K 子源实例。
+        onHardStall = {
+            try { android.util.Log.w("FreedeskProxy", "proxy single connection hard stall; aborting connection without killing :sources") } catch (_: Throwable) { }
+        },
         preferredPorts = TVBOX_PROXY_PORT_RANGE,
+        hasExternalActivePlayback = hasExternalActivePlayback,
     )
 
     private data class Lease(val source: Source, val params: Map<String, String>, val expires: AtomicLong,
@@ -50,6 +56,18 @@ class SourceProxy internal constructor(
         })
     private val leases = ConcurrentHashMap<String, Lease>()
     private val connections = ConcurrentHashMap<Socket, String>()
+    private val lastGlobalStreamProgress = AtomicLong(0L)
+
+    internal fun hasRecentStreamProgress(): Boolean =
+        connections.isNotEmpty() && (clock() - lastGlobalStreamProgress.get()) < stallTimeoutMs
+
+    private fun touchLease(lease: Lease, now: Long) {
+        val target = now + leaseTtlMs
+        val current = lease.expires.get()
+        if (target - current >= (leaseTtlMs / 4).coerceAtLeast(1L)) {
+            lease.expires.compareAndSet(current, target)
+        }
+    }
     // 优先绑定 TVBox/CatVodSpider 标准回环探测端口 9978..9999，全部被占用时回退系统动态端口；
     // 仍监听所有网卡以便局域网手机打开插件配置页（serve 入口严格校验仅放行回环与私有局域网）。
     private val server = openLocalProxyServer(preferredPorts)
@@ -81,22 +99,53 @@ class SourceProxy internal constructor(
         val result = playbackResult(text, source.configBase.ifBlank { source.origin }).apply { remove("freedeskLease") }
         val url = result.optString("url")
         val local = "http://127.0.0.1:${server.localPort}/proxy"
-        val query = extractLocalProxyQuery(url, server.localPort) ?: return result.toString()
-        require(result.optInt("parse", 0) == 0 && result.optInt("jx", 0) == 0 && result.optString("playUrl").isBlank()) { "代理结果仍需要网页解析" }
+        val mainQuery = extractLocalProxyQuery(url, server.localPort)
+        val rawCandidates = extractPlaybackQualityCandidates(result)
+        val hasCandidateProxy = rawCandidates.any { extractLocalProxyQuery(it.url, server.localPort) != null }
+        if (mainQuery == null && !hasCandidateProxy) return result.toString()
+        if (mainQuery != null) {
+            require(result.optInt("parse", 0) == 0 && result.optInt("jx", 0) == 0 && result.optString("playUrl").isBlank()) { "代理结果仍需要网页解析" }
+        }
         prune()
         require(leases.size < 16) { "来源代理会话已满" }
-        val params = parameters(query)
-        require(params["go"] != "SuperParse") { "此代理任务需要尚未接入的网页解析" }
-        val existingFormat = result.optString("format").trim().substringBefore(';').trim()
-        if (result.optString("mimeType").isBlank() && result.optString("mime").isBlank() &&
-            !existingFormat.matches(Regex("[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+"))
-        ) {
-            val inferred = inferProxyMediaMime(params)
-            if (inferred.isNotBlank()) result.put("mime", inferred)
-        }
+        val mainParams = if (mainQuery != null) {
+            parameters(mainQuery).also { params ->
+                require(params["go"] != "SuperParse") { "此代理任务需要尚未接入的网页解析" }
+                val existingFormat = result.optString("format").trim().substringBefore(';').trim()
+                if (result.optString("mimeType").isBlank() && result.optString("mime").isBlank() &&
+                    !existingFormat.matches(Regex("[A-Za-z0-9.+-]+/[A-Za-z0-9.+-]+"))
+                ) {
+                    val inferred = inferProxyMediaMime(params)
+                    if (inferred.isNotBlank()) result.put("mime", inferred)
+                }
+            }
+        } else emptyMap()
         val token = UUID.randomUUID().toString()
-        leases[token] = Lease(source, params, AtomicLong(clock() + leaseTtlMs))
-        return result.put("url", "$local/$token").put("freedeskLease", token).toString()
+        val lease = Lease(source, mainParams, AtomicLong(clock() + leaseTtlMs))
+        val wrappedMainUrl = if (mainQuery != null) "$local/$token" else url
+        if (rawCandidates.isNotEmpty()) {
+            val updatedCandidates = rawCandidates.mapNotNull { candidate ->
+                val q = extractLocalProxyQuery(candidate.url, server.localPort)
+                if (q == null) {
+                    candidate
+                } else if (mainQuery != null && q == mainQuery) {
+                    candidate.copy(url = wrappedMainUrl, isLoopbackProxy = true)
+                } else {
+                    val subParams = runCatching { parameters(q) }.getOrNull() ?: return@mapNotNull null
+                    if (subParams["go"] == "SuperParse") return@mapNotNull null
+                    val resId = synchronized(lease.resources) {
+                        lease.resources.entries.firstOrNull { it.value == subParams }?.key ?: run {
+                            UUID.randomUUID().toString().also { lease.resources[it] = subParams }
+                        }
+                    }
+                    candidate.copy(url = "$local/$token/$resId", isLoopbackProxy = true)
+                }
+            }
+            putQualityCandidates(result, updatedCandidates)
+        }
+        leases[token] = lease
+        if (mainQuery != null) result.put("url", wrappedMainUrl)
+        return result.put("freedeskLease", token).toString()
     }
 
     // Lease for the host-controlled web sniffer: the sniffed media URL and the page request
@@ -195,7 +244,11 @@ class SourceProxy internal constructor(
                         runCatching { socket.close() }
                         runCatching { activeInput.get()?.close() }
                     }
-                    ProxyWatchdogAction.KILL_PROCESS -> onHardStall()
+                    ProxyWatchdogAction.KILL_PROCESS -> {
+                        runCatching { socket.close() }
+                        runCatching { activeInput.get()?.close() }
+                        onHardStall()
+                    }
                 }
             }, checkIntervalMs, checkIntervalMs, TimeUnit.MILLISECONDS)
         }.getOrNull()
@@ -326,8 +379,10 @@ class SourceProxy internal constructor(
             val path = uri.path.removePrefix("/proxy/").split('/')
             val token = path.first()
             require(uri.path.startsWith("/proxy/") && path.size in 1..2 && path.all { it.matches(Regex("[a-f0-9-]{36}")) }) { "代理令牌缺失" }
+            val now = clock()
             val lease = leases[token]
-            if (lease == null || lease.expires.get() <= clock()) { errorReply(socket, 410); return }
+            if (lease == null || lease.expires.get() <= now) { errorReply(socket, 410); return }
+            touchLease(lease, now)
             connections[socket] = token
             activeLease.set(token to lease)
             val resourceParams = if (path.size == 1) lease.params else synchronized(lease.resources) { lease.resources[path[1]] }
@@ -385,7 +440,14 @@ class SourceProxy internal constructor(
             if (hls && status == 200 && first[0] != "HEAD") {
                 require(length == null || length <= 1024 * 1024) { "代理清单过大" }
                 val bytes = requireNotNull(input).readBytesBounded(1024 * 1024)
-                val rewritten = ProxyPlaylist.rewrite(bytes.toString(Charsets.UTF_8)) { resource(lease, token, resourceParams, it) }.toByteArray(Charsets.UTF_8)
+                val upstreamUrl = resourceParams["url"].orEmpty()
+                val adFiltered = M3u8AdFilter.filter(
+                    bytes.toString(Charsets.UTF_8),
+                    upstreamUrl,
+                    NetworkRulesStore.rulesForHost(runCatching { URI(upstreamUrl).host }.getOrNull()),
+                )
+                if (adFiltered.removedSegments > 0) M3u8AdFilterTelemetry.record(adFiltered.removedSegments)
+                val rewritten = ProxyPlaylist.rewrite(adFiltered.text) { resource(lease, token, resourceParams, it) }.toByteArray(Charsets.UTF_8)
                 input.close(); input = rewritten.inputStream()
                 activeInput.set(input)
                 length = rewritten.size.toLong(); headers["content-length"] = length.toString()
@@ -412,12 +474,21 @@ class SourceProxy internal constructor(
                         output.write(buffer, 0, n)
                     } finally {
                         inClientWrite.set(false)
-                        progress.set(clock())
+                        val writeNow = clock()
+                        progress.set(writeNow)
+                        lastGlobalStreamProgress.set(writeNow)
+                        touchLease(lease, writeNow)
                     }
                     remaining -= n
                 }
                 inClientWrite.set(true)
-                try { output.flush() } finally { inClientWrite.set(false); progress.set(clock()) }
+                try { output.flush() } finally {
+                    inClientWrite.set(false)
+                    val flushNow = clock()
+                    progress.set(flushNow)
+                    lastGlobalStreamProgress.set(flushNow)
+                    touchLease(lease, flushNow)
+                }
             }
         } catch (err: Throwable) {
             runCatching { android.util.Log.w("FreedeskProxy", "serve fail headersSent=$headersSent err=${err.javaClass.simpleName}:${err.message?.take(100)?.replace(Regex("[A-Za-z][A-Za-z0-9+.-]*://\\S+"), "<url>")}") }

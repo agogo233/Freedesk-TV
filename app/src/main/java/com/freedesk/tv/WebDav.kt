@@ -18,7 +18,7 @@ import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
 internal object WebDav {
-    val client = OkHttpClient.Builder().followRedirects(false).followSslRedirects(false)
+    val client = OkHttpClient.Builder().dns(Ipv4FirstDns).followRedirects(false).followSslRedirects(false)
         .connectTimeout(12, TimeUnit.SECONDS).readTimeout(15, TimeUnit.SECONDS).callTimeout(30, TimeUnit.SECONDS).build()
     fun settings(context: Context) = MusicLocations(context).settings("webdav", "webdav")
     fun location(text: String): URI {

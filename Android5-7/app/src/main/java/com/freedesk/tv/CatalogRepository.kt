@@ -108,7 +108,8 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         })
     }
     suspend fun fetchResponse(url: String, limit: Int = 8 * 1024 * 1024, headers: Map<String, String> = emptyMap(), form: Map<String, String>? = null,
-        rawBody: String? = null, contentType: String = "application/octet-stream", timeoutMs: Long = 25_000, client: okhttp3.OkHttpClient = http): Response = kotlinx.coroutines.withTimeout(timeoutMs) {
+        rawBody: String? = null, contentType: String = "application/octet-stream", timeoutMs: Long = 25_000, client: okhttp3.OkHttpClient = http,
+        allowHttpsDowngrade: Boolean = false): Response = kotlinx.coroutines.withTimeout(timeoutMs) {
         require(limit >= 0)
         require(form == null || rawBody == null) { "请求体类型冲突" }
         var current = CatalogParser.httpUrl(url)
@@ -117,14 +118,14 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         val bodyType = if (form != null) "application/x-www-form-urlencoded; charset=UTF-8" else contentType
         for (hop in 0..5) {
             coroutineContext.ensureActive()
-            val request = okhttp3.Request.Builder().url(current).header("User-Agent", "Freedesk-TV/1.0.0")
+            val request = okhttp3.Request.Builder().url(current).header("User-Agent", "okhttp/4.12.0")
                 .header("Accept", "application/json, application/xml, text/plain, */*")
             forwarded.forEach { (key, value) -> request.header(key, value) }
             body?.let { request.post(it.toRequestBody(bodyType.toMediaType())) }
             val result = read(request.build(), limit, client)
             if (result.code !in 300..399) return@withTimeout Response(result.bytes, result.url)
             require(hop < 5) { "重定向次数过多" }
-            val next = SourceHttpRedirects.follow(result.url, result.location, result.code, forwarded, if (body == null) "GET" else "POST")
+            val next = SourceHttpRedirects.follow(result.url, result.location, result.code, forwarded, if (body == null) "GET" else "POST", allowHttpsDowngrade = allowHttpsDowngrade)
             current = next.url; forwarded = next.headers
             if (next.method == "GET") body = null
         }
@@ -132,7 +133,8 @@ class CatalogRepository(private val context: android.content.Context? = null) {
     }
 
     suspend fun page(source: Source, category: String = "", page: Int = 1, query: String = "", detail: String = "",
-        filters: Map<String, String> = emptyMap(), onRowsBeforeCategories: ((CatalogPage) -> Unit)? = null): CatalogPage {
+        filters: Map<String, String> = emptyMap(), onRowsBeforeCategories: ((CatalogPage) -> Unit)? = null,
+        bypassLiveCache: Boolean = false): CatalogPage {
         require(source.enabled) { "来源已停用" }
         if (!source.supported) {
             RuntimeAudit.record(source, "gate", if (source.kind == 3) "APPROVAL_REQUIRED" else "TYPE_UNSUPPORTED")
@@ -141,17 +143,24 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         require(query.isBlank() || source.searchable) { "此来源已关闭搜索，可继续浏览分类" }
         require(filters.isEmpty() || (source.kind in listOf(3, 4) && category.isNotBlank() && query.isBlank() && detail.isBlank())) { "此请求不支持来源筛选" }
         if (source.kind == 3) {
+            if (BuiltinRuleEngine.shouldHandle(source)) {
+                return BuiltinRuleEngine.page(source, category = category, page = page, query = query, detail = detail)
+            }
             val operation = when { detail.isNotBlank() -> "detail"; query.isNotBlank() -> "search"; category.isNotBlank() -> "category"; else -> "home" }
             val args = org.json.JSONObject().put("category", category).put("page", page).put("query", query).put("detail", detail).put("filters", org.json.JSONObject(filters))
             val response = runtime().call(source, operation, args)
             require(operation != "search" || response.isNotBlank()) { "来源未返回搜索数据，无法确认是否有匹配；请稍后重试或切换来源" }
-            return withContext(Dispatchers.Default) { CatalogParser.json(response, source) }
+            return withContext(Dispatchers.Default) { CatalogParser.json(response, source, requestedPage = page) }
         }
         if (source.kind == 4) {
             val response = remote(source, RemoteSource.parameters(source, category, page, query, detail, filters = filters))
-            return withContext(Dispatchers.Default) { CatalogParser.json(response.text, source) }
+            return withContext(Dispatchers.Default) { CatalogParser.json(response.text, source, requestedPage = page) }
         }
         if (source.kind == -1) {
+            if (!bypassLiveCache) {
+                val cached = withContext(Dispatchers.IO) { LiveCatalogCache.read(context, source) }
+                if (cached != null) return cached
+            }
             val local = source.url.startsWith("file://", true) || source.url.startsWith("content://", true)
             val text: String
             val baseUrl: String
@@ -159,18 +168,30 @@ class CatalogRepository(private val context: android.content.Context? = null) {
                 text = readLocalText(source.url)
                 baseUrl = source.url
             } else {
-                val headers = source.headers.filterKeys { !it.equals("Cache-Control", true) && !it.equals("Pragma", true) } +
-                    mapOf("Cache-Control" to "no-cache", "Pragma" to "no-cache")
-                val response = fetchResponse(source.url, limit = 16 * 1024 * 1024, headers = headers)
-                text = response.text
+                val headers = if (bypassLiveCache) {
+                    source.headers.filterKeys { !it.equals("Cache-Control", true) && !it.equals("Pragma", true) } +
+                        mapOf("Cache-Control" to "no-cache")
+                } else {
+                    source.headers
+                }
+                val response = fetchResponse(
+                    source.url,
+                    limit = 16 * 1024 * 1024,
+                    headers = headers,
+                    timeoutMs = 15_000,
+                    allowHttpsDowngrade = true,
+                )
+                text = LiveCatalogCache.decodeLivePlaylistBytes(response.bytes)
                 baseUrl = response.url
             }
-            return withContext(Dispatchers.Default) {
-                val header = text.lineSequence().firstOrNull { it.trimStart().removePrefix("\uFEFF").startsWith("#EXTM3U") }.orEmpty()
-                val declared = Regex("(?:url-tvg|x-tvg-url)=\"([^\"]+)\"").find(header)?.groupValues?.get(1).orEmpty()
+            val parsed = withContext(Dispatchers.Default) {
+                val header = text.lineSequence().firstOrNull { it.trimStart().removePrefix("\uFEFF").startsWith("#EXTM3U", ignoreCase = true) }.orEmpty()
+                val declared = Regex("(?:url-tvg|x-tvg-url)=\"([^\"]+)\"", RegexOption.IGNORE_CASE).find(header)?.groupValues?.get(1).orEmpty()
                 val epg = epgUrlCandidates(source.epgUrl.ifBlank { declared }, baseUrl).joinToString(",")
                 CatalogPage(emptyList(), CatalogParser.live(text, source.id, baseUrl), 1, 1, epg)
             }
+            withContext(Dispatchers.IO) { LiveCatalogCache.write(context, source, parsed) }
+            return parsed
         }
         fun url(parameters: Map<String, String>): String {
             val uri = URI(source.url)
@@ -183,8 +204,8 @@ class CatalogRepository(private val context: android.content.Context? = null) {
             require(!CatalogParser.isWebPage(text)) { "接口返回网页而非 CMS 数据，请检查地址或来源验证要求" }
             if (start.startsWith('<')) {
                 require(Regex("<(rss|list|class)(?:[\\s>])", RegexOption.IGNORE_CASE).containsMatchIn(start)) { "来源未返回 CMS XML 结构" }
-                xml(text, source)
-            } else CatalogParser.json(text, source)
+                xml(text, source, requestedPage = page)
+            } else CatalogParser.json(text, source, requestedPage = page)
         }
         // 首次进入 CMS 首页时，并发拉取内容页与 ac=list 分类宣言，消除两次串行 RTT 叠加耗时。
         val prefetchCategories = detail.isBlank() && query.isBlank() && category.isBlank() && page == 1
@@ -229,7 +250,14 @@ class CatalogRepository(private val context: android.content.Context? = null) {
             coroutineContext.ensureActive()
             if (result.media.isNotEmpty()) onRowsBeforeCategories?.invoke(result)
             val declaration = categoryTask?.await()
-            result.copy(categories = declaration?.categories.orEmpty(), categoriesProvided = declaration?.categoriesProvided ?: false)
+            val mergedPageCount = if (result.pageCountKnown || declaration?.pageCountKnown != true) result.pageCount else declaration.pageCount
+            val mergedKnown = result.pageCountKnown || (declaration?.pageCountKnown == true)
+            result.copy(
+                categories = declaration?.categories.orEmpty(),
+                categoriesProvided = declaration?.categoriesProvided ?: false,
+                pageCount = mergedPageCount,
+                pageCountKnown = mergedKnown,
+            )
         }
     }
 
@@ -237,7 +265,7 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         for (url in epgUrlCandidates(declaration)) {
             val result = kotlinx.coroutines.withTimeoutOrNull(8_000) {
                 try {
-                    val bytes = fetchBytes(url, EpgParser.MAX_BYTES)
+                    val bytes = fetchResponse(url, limit = EpgParser.MAX_BYTES, timeoutMs = 8_000, allowHttpsDowngrade = true).bytes
                     val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { ParsedEpg.parse(bytes) }
                     require(parsed.guide.programmes.values.any { it.isNotEmpty() }) { "节目单没有节目" }
                     parsed
@@ -254,9 +282,30 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         return fetchResponse(if (post) source.url else RemoteSource.url(source.url, args), headers = source.headers, form = if (post) args else null)
     }
 
+    suspend fun action(source: Source, payload: String): String {
+        require(source.enabled && source.supported && source.kind == 3) { "此来源不支持插件动作" }
+        return runtime().call(source, "action", org.json.JSONObject().put("action", payload))
+    }
+
+    suspend fun proxyInfo(source: Source): PanConfigEndpoint {
+        require(source.enabled && source.supported && source.kind == 3) { "此来源尚未批准执行" }
+        val raw = runtime().call(source, "proxyInfo")
+        val obj = org.json.JSONObject(raw.ifBlank { "{}" })
+        return PanConfigEndpoint(
+            localPort = obj.optInt("localPort", 0),
+            lanHost = obj.optString("lanHost").trim(),
+        )
+    }
+
     suspend fun resolve(source: Source, episode: Episode, line: String): ResolvedPlayback {
         require(source.enabled) { "来源已停用" }
-        if (source.kind == 3) return ResolvedPlayback.parse(runtime().call(source, "player", org.json.JSONObject().put("line", line).put("url", episode.url)), source.configBase.ifBlank { source.origin }, runtimeLease = true)
+        if (source.kind == 3) {
+            if (BuiltinRuleEngine.shouldHandle(source)) {
+                val (url, headers) = BuiltinRuleEngine.resolvePlay(source, line, episode.url)
+                return ResolvedPlayback(url, headers, "")
+            }
+            return ResolvedPlayback.parse(runtime().call(source, "player", org.json.JSONObject().put("line", line).put("url", episode.url)), source.configBase.ifBlank { source.origin }, runtimeLease = true)
+        }
         require(source.kind == 4) { "此来源没有已接入的播放解析档案" }
         val response = remote(source, RemoteSource.parameters(source, play = episode.url, flag = line))
         val plans = context?.let { playbackParserPlans(it, source, response.text, line) }.orEmpty()
@@ -337,7 +386,7 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         return JsonPlayback.task(response.text, response.url, request, allowWeb = true)
     }
 
-    private fun xml(text: String, source: Source): CatalogPage {
+    private fun xml(text: String, source: Source, requestedPage: Int = 1): CatalogPage {
         require(!text.contains("<!DOCTYPE", true) && !text.contains("<!ENTITY", true)) { "不接受 XML 外部实体声明" }
         val parser = Xml.newPullParser()
         parser.setInput(text.reader())
@@ -347,7 +396,10 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         var categoriesProvided = false
         var fields = linkedMapOf<String, String>()
         var lines = mutableListOf<PlayLine>()
-        var page = 1; var count = 1
+        var rawPage: Long? = null
+        var rawPageCount: Long? = null
+        var rawTotal: Long? = null
+        var rawLimit: Long? = null
         var event = parser.eventType
         while (event != XmlPullParser.END_DOCUMENT) {
             if (event == XmlPullParser.START_TAG) when (parser.name) {
@@ -358,8 +410,16 @@ class CatalogRepository(private val context: android.content.Context? = null) {
                     categories += Category(id, parser.nextText(), parent.takeUnless { it == "0" }.orEmpty())
                 }
                 "list" -> {
-                    page = parser.getAttributeValue(null, "page")?.toIntOrNull() ?: 1
-                    count = parser.getAttributeValue(null, "pagecount")?.toIntOrNull() ?: 1
+                    for (index in 0 until parser.attributeCount) {
+                        val attr = parser.getAttributeName(index)?.lowercase().orEmpty()
+                        val value = parsePositiveLong(parser.getAttributeValue(index)) ?: continue
+                        when (attr) {
+                            "page", "pg", "pageindex", "current", "currentpage" -> if (rawPage == null) rawPage = value
+                            "pagecount", "page_count", "totalpages", "total_pages", "pages", "maxpage" -> if (rawPageCount == null) rawPageCount = value
+                            "recordcount", "total", "totalcount", "total_count" -> if (rawTotal == null) rawTotal = value
+                            "pagesize", "page_size", "limit", "per_page" -> if (rawLimit == null) rawLimit = value
+                        }
+                    }
                 }
                 "video" -> { fields = linkedMapOf(); lines = mutableListOf() }
                 "id", "name", "pic", "note", "des", "year", "area", "type", "lang", "language" -> fields[parser.name] = parser.nextText()
@@ -386,7 +446,17 @@ class CatalogRepository(private val context: android.content.Context? = null) {
             }
             event = parser.next()
         }
-        return CatalogPage(source.visibleCategories(categories), media, page, count.coerceAtLeast(1), categoriesProvided = categoriesProvided, notice = source.categoryWarning(categories))
+        val pagination = resolvePagination(
+            rawPage = rawPage,
+            rawPageCount = rawPageCount,
+            rawTotal = rawTotal,
+            rawLimit = rawLimit,
+            mediaSize = media.size,
+            requestedPage = requestedPage,
+            sourceKind = source.kind,
+        )
+        return CatalogPage(source.visibleCategories(categories), media, pagination.page, pagination.pageCount,
+            categoriesProvided = categoriesProvided, notice = source.categoryWarning(categories), pageCountKnown = pagination.pageCountKnown)
     }
 }
 

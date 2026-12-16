@@ -81,4 +81,101 @@ class CatalogBatchTest {
         }
         started.await(); task.cancelAndJoin(); assertFalse(published)
     }
+    @Test fun jsonPaginationHandlesSentinelAliasesTotalLimitAndOuterWrapper() {
+        val dynamic = Source("dyn", "动态源", "csp_Wex", 3)
+        val cms = Source("cms", "采集站", "https://example.com/api.php/provide/vod/", 1)
+
+        // 1. Int.MAX_VALUE 哨兵识别为总页数未知
+        val sentinel = CatalogParser.json("""{"page":1,"pagecount":2147483647,"total":2147483647,"list":[{"vod_id":"1","vod_name":"甲"}]}""", dynamic)
+        assertFalse(sentinel.pageCountKnown)
+        assertEquals(1, sentinel.page)
+
+        // 2. 动态源 9999 无可靠 total 识别为未知，而 CMS 真实大站 9553 保留真实总页数
+        val dynPlaceholder = CatalogParser.json("""{"page":1,"pagecount":9999,"list":[{"vod_id":"1","vod_name":"甲"}]}""", dynamic)
+        assertFalse(dynPlaceholder.pageCountKnown)
+        val cmsLarge = CatalogParser.json("""{"page":1,"pagecount":" 9,553 ","list":[{"vod_id":"1","vod_name":"甲"}]}""", cms)
+        assertTrue(cmsLarge.pageCountKnown)
+        assertEquals(9553, cmsLarge.pageCount)
+
+        // 3. 缺 pagecount 时由 total + limit 反推真实总页数
+        val derived = CatalogParser.json("""{"page":2,"total":250,"limit":20,"list":[{"vod_id":"2","vod_name":"乙"}]}""", dynamic, requestedPage = 2)
+        assertTrue(derived.pageCountKnown)
+        assertEquals(2, derived.page)
+        assertEquals(13, derived.pageCount)
+
+        // 4. 外层放分页 + 内层 data 放 list，以及驼峰 totalPages 兼容
+        val wrapped = CatalogParser.json("""{"pageIndex":3,"totalPages":"42","data":{"list":[{"vod_id":"3","vod_name":"丙"}]}}""", cms, requestedPage = 3)
+        assertTrue(wrapped.pageCountKnown)
+        assertEquals(3, wrapped.page)
+        assertEquals(42, wrapped.pageCount)
+
+        // 5. 省略 pagecount 与 total 时识别为未知，且回退使用 requestedPage
+        val omitted = CatalogParser.json("""{"list":[{"vod_id":"4","vod_name":"丁"}]}""", dynamic, requestedPage = 4)
+        assertFalse(omitted.pageCountKnown)
+        assertEquals(4, omitted.page)
+
+        // 6. 第 2 页错填 pagecount=1 但有数据时，不误判为精确末尾
+        val lower = CatalogParser.json("""{"page":2,"pagecount":1,"list":[{"vod_id":"5","vod_name":"戊"}]}""", dynamic, requestedPage = 2)
+        assertFalse(lower.pageCountKnown)
+        assertEquals(2, lower.page)
+    }
+    @Test fun batchAppendsUnknownTotalUntilEmptyAndDowngradesSlidingProbe() = runBlocking {
+        // 1. 未知总页数可以持续翻页，直到遇到空页并收敛为真实有效页数（不含空页）
+        val unknownStart = CatalogBatch.Progress(media(0, 10), nextPage = 2, pageCount = 1, hasMore = true, pageCountKnown = false, loadedPages = 1)
+        val converged = CatalogBatch.append(unknownStart, { 80 }, pageBudget = 5, load = { n ->
+            when (n) {
+                2 -> CatalogPage(emptyList(), media(10, 10), 2, 2, pageCountKnown = false)
+                3 -> CatalogPage(emptyList(), media(20, 10), 3, 3, pageCountKnown = false)
+                else -> CatalogPage(emptyList(), emptyList(), n, n, pageCountKnown = false)
+            }
+        }, publish = {})
+        assertEquals(30, converged.items.size)
+        assertFalse(converged.hasMore)
+        assertTrue(converged.pageCountKnown)
+        assertEquals(3, converged.loadedPages)
+        assertEquals(3, converged.pageCount)
+
+        // 2. 探针式 pg+1 假总页数（1/2 -> 2/3 -> 3/4）自动降级为未知总页数
+        val probeStart = CatalogBatch.Progress(media(0, 10), nextPage = 2, pageCount = 2, hasMore = true, pageCountKnown = true, loadedPages = 1)
+        val probeAfter = CatalogBatch.append(probeStart, { 30 }, pageBudget = 3, load = { n ->
+            CatalogPage(emptyList(), media((n - 1) * 10, 10), n, n + 1, pageCountKnown = true)
+        }, publish = {})
+        assertEquals(30, probeAfter.items.size)
+        assertTrue(probeAfter.hasMore)
+        assertFalse(probeAfter.pageCountKnown)
+        assertEquals(3, probeAfter.loadedPages)
+
+        // 3. 后续页漏传 pagecount 时沿用前页已知总页数，避免 2/1 倒挂
+        val keepKnownStart = CatalogBatch.Progress(media(0, 10), nextPage = 2, pageCount = 50, hasMore = true, pageCountKnown = true, loadedPages = 1)
+        val kept = CatalogBatch.append(keepKnownStart, { 20 }, pageBudget = 1, load = { n ->
+            CatalogPage(emptyList(), media(10, 10), n, n, pageCountKnown = false)
+        }, publish = {})
+        assertTrue(kept.hasMore)
+        assertTrue(kept.pageCountKnown)
+        assertEquals(50, kept.pageCount)
+        assertEquals(2, kept.loadedPages)
+    }
+    @Test fun diskCacheHealsLegacySentinelPageCountOnRead() {
+        val dir = kotlin.io.path.createTempDirectory("freedesk-swr-heal").toFile()
+        try {
+            val base = Source("s1", "测试源", "csp_Test", 3, enabled = true)
+            val source = base.copy(runtimeSha256 = "a".repeat(64), runtimeConfigDigest = base.configDigest, runtimeApprovedAt = 1L)
+            val cache = RuntimeCatalogDiskCache(dir)
+            val initial = CatalogPage(
+                categories = listOf(Category("1", "电影")),
+                media = media(0, 5),
+                page = 1,
+                pageCount = Int.MAX_VALUE,
+                categoriesProvided = true,
+                pageCountKnown = true,
+            )
+            cache.write(source, "1", initial)
+            val restored = cache.read(source, "1")
+            assertNotNull(restored)
+            assertFalse(restored!!.pageCountKnown)
+            assertEquals(1, restored.pageCount)
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

@@ -56,7 +56,8 @@ import kotlinx.coroutines.launch
     TvDialog(onDismissRequest = { if (!busy) back() }) {
         // Android dialog windows supply their own density; retain the app's compact layout and text scale.
         CompositionLocalProvider(LocalDensity provides density) {
-        Column(Modifier.widthIn(max = 680.dp).heightIn(max = 600.dp).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp),
+        TvGlassDialogSurface(Modifier.widthIn(max = 680.dp).heightIn(max = 600.dp)) {
+        Column(Modifier.fillMaxWidth().padding(24.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(title, color = Ink, fontSize = 26.sp)
             LazyColumn(Modifier.weight(1f, fill = false).fillMaxWidth()
@@ -109,6 +110,7 @@ import kotlinx.coroutines.launch
                 if (allowConfirm) TvAction(confirmLabel, Modifier.weight(1f).focusRequester(confirmFocus).focusProperties { up = if (showParent) parent else body; canFocus = !busy }, primary = true) { if (!busy) confirm() }
                 TvAction("取消", Modifier.weight(1f).focusRequester(cancel).focusProperties { up = if (showParent) parent else body; canFocus = !busy }) { if (!busy) dismiss() }
             }
+        }
         }
         LaunchedEffect(busy, preview.origin, restoreWarehouseUrl, allowConfirm) {
             if (!busy) {

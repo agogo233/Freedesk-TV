@@ -26,6 +26,8 @@ enum class ActionGlyph(val outline: String) {
     SETTINGS("M12 2 V5 M12 19 V22 M2 12 H5 M19 12 H22 M5 5 L7 7 M17 17 L19 19 M5 19 L7 17 M17 7 L19 5 M19 12 A7 7 0 1 1 5 12 A7 7 0 1 1 19 12 M15 12 A3 3 0 1 1 9 12 A3 3 0 1 1 15 12"),
     PLAY("M7 3 L21 12 L7 21 Z"), PAUSE("M6 3 H9 V21 H6 Z M15 3 H18 V21 H15 Z"),
     STOP("M5 5 H19 V19 H5 Z"),
+    DISABLE("M21 12 A9 9 0 1 1 3 12 A9 9 0 1 1 21 12 M6 6 L18 18"),
+    MIC("M15 6 A3 3 0 0 0 9 6 V11 A3 3 0 0 0 15 11 Z M6 11 A6 6 0 0 0 18 11 M12 17 V21 M8 21 H16"),
     REWIND("M12 5 L3 12 L12 19 Z M22 5 L13 12 L22 19 Z"),
     FORWARD("M2 5 L11 12 L2 19 Z M12 5 L21 12 L12 19 Z"),
     PREVIOUS("M4 3 V21 M20 4 L7 12 L20 20 Z"), NEXT("M20 3 V21 M4 4 L17 12 L4 20 Z"),
@@ -117,8 +119,10 @@ fun actionGlyph(text: String): ActionGlyph {
         has("音量") -> ActionGlyph.VOLUME
         has("倍速", "速度", "测速") -> ActionGlyph.SPEED
         has("画幅", "比例", "拉伸") -> ActionGlyph.ASPECT
+        has("语音") -> ActionGlyph.MIC
         has("播放", "续播", "试播") -> ActionGlyph.PLAY
-        has("停止", "停用") -> ActionGlyph.STOP
+        has("停用", "禁用") -> ActionGlyph.DISABLE
+        has("停止") -> ActionGlyph.STOP
         has("收藏") -> ActionGlyph.STAR
         has("历史", "最近") -> ActionGlyph.HISTORY
         has("仓库") -> ActionGlyph.DATABASE

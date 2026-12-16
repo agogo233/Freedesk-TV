@@ -35,12 +35,36 @@ internal class PlaybackPreferences(context: Context) {
             Key(file, name, { it.getInt(name, default) }) { editor, value -> editor.putInt(name, value) }
         private fun language(name: String) =
             Key("playback", name, { it.getString(name, "").orEmpty() }) { editor, value -> editor.putString(name, value) }
+        private fun text(name: String, default: String, file: String = "playback") =
+            Key(file, name, { it.getString(name, default) ?: default }) { editor, value -> editor.putString(name, value) }
 
         val autoNext = boolean("autoNext", true)
         val compatibilityOutput = boolean("compatibilityOutput", false)
         val seekStep = number("seekStepSeconds", 10)
-        val hideSeconds = number("controlsHideSeconds", 5)
+        val hideSeconds = number("controlsHideSeconds", 6)
+        val aspectMode = text("aspectMode", "FIT")
+        val bufferPreset = text("bufferPreset", "BALANCED")
+        val multiThreadRange = boolean("multiThreadRange", true)
+        val showSpeedHudWhenHidden = boolean("showSpeedHudWhenHidden", false)
+        val showMiniProgressWhenHidden = boolean("showMiniProgressWhenHidden", false)
+        val danmakuEnabled = boolean("danmakuEnabled", false)
+        val danmakuArea = text("danmakuArea", "TOP_QUARTER")
+        val danmakuAlpha = number("danmakuAlpha", 75)
+        val danmakuFontSize = number("danmakuFontSize", 24)
+        val danmakuSpeedPct = number("danmakuSpeedPct", 100)
+        val danmakuFilterSpecial = boolean("danmakuFilterSpecial", false)
+        val audioOffsetMs = number("audioOffsetMs", 0)
+        val audioDecoderMode = text("audioDecoderMode", "AUTO")
+        val hdrColorMode = text("hdrColorMode", "AUTO")
+        val subtitleStylePreset = text("subtitleStylePreset", "BOX", "subtitle")
+        val udpxyUrl = text("udpxyUrl", "")
+        val searchConcurrency = number("searchConcurrency", 8)
+        val disabledSearchSourceIds = text("disabledSearchSourceIds", "")
+        val dlnaReceiverEnabled = boolean("dlnaReceiverEnabled", false)
+        val dohEnabled = boolean("dohEnabled", true)
         val subtitleSize = number("fontSizeSp", 27, "subtitle")
+        /** 手机扫码远程助手开机自启：默认关闭；开启后启动 App 即在后台自动监听局域网远程连接（0% 空闲 CPU）。 */
+        val remoteAssistantAutoStart = boolean("remoteAssistantAutoStart", false)
         val subtitleBottom = number("bottomInsetDp", 150, "subtitle")
         val audioLanguage = language("audioLanguage")
         val subtitleLanguage = language("subtitleLanguage")
@@ -99,6 +123,8 @@ internal class PlaybackPreferences(context: Context) {
                 }
                 committed.value++
                 if (key === autoNext) committedAutoNext.value++
+                if (key === dohEnabled && next is Boolean) NetworkRulesStore.setDohEnabled(next)
+                if (key === audioOffsetMs && next is Int) AudioSyncController.setOffsetMs(next)
             }
         }, executor)
 }

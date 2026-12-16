@@ -31,7 +31,8 @@ import kotlinx.coroutines.launch
     var bodyFocused by remember { mutableStateOf(false) }
     TvDialog(onDismissRequest = { if (!busy) dismiss() }) {
         CompositionLocalProvider(LocalDensity provides density) {
-            Column(Modifier.widthIn(max = 720.dp).heightIn(max = 600.dp).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp),
+            TvGlassDialogSurface(Modifier.widthIn(max = 720.dp).heightIn(max = 600.dp)) {
+            Column(Modifier.fillMaxWidth().padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("仓库修订记录", color = Ink, fontSize = 25.sp)
                 LazyColumn(Modifier.weight(1f).fillMaxWidth()
@@ -74,6 +75,7 @@ import kotlinx.coroutines.launch
                     if (busy) item { Text("正在读取…", color = Muted, fontSize = 16.sp) }
                 }
                 TvAction("关闭", Modifier.focusRequester(close).focusProperties { up = body }) { if (!busy) dismiss() }
+            }
             }
             LaunchedEffect(busy) { if (!busy) close.requestFocus() }
             LaunchedEffect(error) { if (error.isNotBlank()) list.scrollToItem(2 + history.entries.size + if (history.entries.isEmpty()) 1 else 0) }

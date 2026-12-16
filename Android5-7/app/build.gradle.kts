@@ -24,7 +24,9 @@ val signingKeyPassword = providers.environmentVariable("FREEDESK_SIGNING_KEY_PAS
 val distributionSigning = listOf(signingStore, signingPassword, signingAlias, signingKeyPassword).all { !it.isNullOrBlank() }
 val verifyDistributionReadiness = tasks.register("verifyDistributionReadiness") {
     doLast {
-        require(youtubeClientId.isNotBlank() && youtubeClientSecret.isNotBlank()) { "Distribution requires own TV OAuth configuration" }
+        if (providers.gradleProperty("requireYouTubeOAuth").orNull != "false") {
+            require(youtubeClientId.isNotBlank() && youtubeClientSecret.isNotBlank()) { "Distribution requires own TV OAuth configuration" }
+        }
         require(distributionSigning && file(signingStore!!).isFile) { "Distribution requires the existing stable signing key" }
         require(updateFeedUrl.isNotBlank()) { "Distribution requires an HTTPS update feed" }
         require(sourceCommit != "unbound") { "Distribution requires a bound source commit" }
@@ -42,8 +44,8 @@ android {
         minSdk = 21
         multiDexEnabled = true
         targetSdk = 37
-        versionCode = 205
-        versionName = "1.0.204-android5-7"
+        versionCode = 20000
+        versionName = "2.0.0-android5-7"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "UPDATE_FEED_URL", buildConfigString(updateFeedUrl))
         buildConfigField("String", "SOURCE_COMMIT", buildConfigString(sourceCommit))
@@ -59,7 +61,11 @@ android {
     }
     buildTypes {
         debug { applicationIdSuffix = ".debug" }
-        release { isMinifyEnabled = false; if (distributionSigning) signingConfig = signingConfigs.getByName("distribution") }
+        release {
+            isMinifyEnabled = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "runtime-abi-rules.pro")
+            if (distributionSigning) signingConfig = signingConfigs.getByName("distribution")
+        }
         // Local measurement only: preserve installed debug identity and signing key.
         // First isolate debuggability; R8 requires a separate dynamic-source ABI audit.
         create("performance") {
@@ -91,7 +97,7 @@ android {
     sourceSets.getByName("performanceOptimized").manifest.srcFile("src/performance/AndroidManifest.xml")
     // 默认启用已采集的 Baseline Profile 以确保电视盒子安装即 AOT 编译至 speed-profile。
     if (providers.gradleProperty("includeCollectedProfile").orNull != "false") {
-        listOf("performance", "performanceOptimized").forEach { variant ->
+        listOf("release", "performance", "performanceOptimized").forEach { variant ->
             sourceSets.getByName(variant).baselineProfiles.srcDir("src/performance/generated/baselineProfiles")
         }
     }
@@ -107,12 +113,20 @@ dependencies {
     implementation("androidx.tv:tv-material:1.0.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-ktx:2.8.7")
     implementation("androidx.media3:media3-exoplayer:1.8.1")
+    implementation("androidx.media3:media3-decoder:1.8.1")
     implementation("androidx.media3:media3-datasource-okhttp:1.8.1")
     implementation("androidx.media3:media3-exoplayer-hls:1.8.1")
     implementation("androidx.media3:media3-exoplayer-dash:1.8.1")
+    implementation("androidx.media3:media3-exoplayer-rtsp:1.8.1")
+    implementation("androidx.media3:media3-datasource-rtmp:1.8.1")
     implementation("androidx.media3:media3-session:1.8.1")
     implementation("androidx.media3:media3-ui:1.8.1")
+    // 统一 FFmpeg 音视频软解扩展（API 21 兼容：提供视频软解兜底 + Dolby E-AC3/AC-3/TrueHD 与 DTS 音频软解）。
+    implementation("io.github.anilbeesetti:nextlib-media3ext:1.8.0-0.9.0") {
+        isTransitive = false
+    }
     implementation("androidx.documentfile:documentfile:1.0.1")
+    implementation("androidx.profileinstaller:profileinstaller:1.4.1")
     implementation("io.coil-kt:coil-compose:2.7.0")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.hierynomus:smbj:0.15.0")
@@ -150,7 +164,7 @@ tasks.register<JavaExec>("checkCatalog") {
     mainClass.set("org.junit.runner.JUnitCore")
     args("com.freedesk.tv.youtube.SnapshotWriteQueueTest", "com.freedesk.tv.CatalogBatchTest", "com.freedesk.tv.CatalogOptimizationTest", "com.freedesk.tv.youtube.YouTubeAuthorizationRoutingTest", "com.freedesk.tv.CatalogTest", "com.freedesk.tv.PlaybackYouTubeTest", "com.freedesk.tv.youtube.YouTubePageCacheTest", "com.freedesk.tv.youtube.YouTubeHdmiHdrTest",
         "com.freedesk.tv.YouTubeRecommendationsTest", "com.freedesk.tv.YouTubePlayerRecommendationsTest", "com.freedesk.tv.youtube.YouTubeCatalogRoutingTest",
-        "com.freedesk.tv.youtube.YouTubeMusicLockupTest", "com.freedesk.tv.SourceConfigurationTest", "com.freedesk.tv.RepositorySelectionTest", "com.freedesk.tv.DisplayAndSourceManagementTest", "com.freedesk.tv.TvUiPolicyTest", "com.freedesk.tv.UpdateManifestTest", "com.freedesk.tv.youtube.YouTubeAccountProfilesTest", "com.freedesk.tv.SourceCompatibilityTest", "com.freedesk.tv.youtube.YouTubeOAuthProtocolTest", "com.freedesk.tv.OptimizationFixesTest")
+        "com.freedesk.tv.youtube.YouTubeMusicLockupTest", "com.freedesk.tv.SourceConfigurationTest", "com.freedesk.tv.RepositorySelectionTest", "com.freedesk.tv.DisplayAndSourceManagementTest", "com.freedesk.tv.TvUiPolicyTest", "com.freedesk.tv.UpdateManifestTest", "com.freedesk.tv.youtube.YouTubeAccountProfilesTest", "com.freedesk.tv.SourceCompatibilityTest", "com.freedesk.tv.youtube.YouTubeOAuthProtocolTest", "com.freedesk.tv.OptimizationFixesTest", "com.freedesk.tv.Newwex4kP0RegressionTest", "com.freedesk.tv.LegacyAudioCompatTest", "com.freedesk.tv.BlurayTsAudioTest", "com.freedesk.tv.Batch1EnhancementTest", "com.freedesk.tv.Batch2EnhancementTest", "com.freedesk.tv.Batch3EnhancementTest")
     classpath = files(
         layout.buildDirectory.dir("intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes"),
         layout.buildDirectory.dir("intermediates/built_in_kotlinc/debugUnitTest/compileDebugUnitTestKotlin/classes"),

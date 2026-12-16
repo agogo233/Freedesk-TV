@@ -76,9 +76,9 @@ internal class CatalogPageCache(
  */
 internal class RuntimeCatalogSessionCache(
     private val clock: () -> Long = { android.os.SystemClock.elapsedRealtime() },
-    private val maxPages: Int = 24,
-    private val maxItems: Int = 1600,
-    private val ttlMs: Long = 300_000L,
+    private val maxPages: Int = 48,
+    private val maxItems: Int = 3200,
+    private val ttlMs: Long = 900_000L,
 ) {
     private data class Entry(val page: CatalogPage, val sourceId: String, val expiresAt: Long)
     private data class CategoryEntry(val sourceId: String, val categories: List<Category>, val filters: Map<String, List<CatalogFilter>>, val expiresAt: Long)
@@ -232,6 +232,7 @@ private fun encodeCatalogPageDisk(page: CatalogPage): JSONObject {
         .put("savedAt", System.currentTimeMillis())
         .put("page", page.page)
         .put("pageCount", page.pageCount)
+        .put("pageCountKnown", page.pageCountKnown)
         .put("categoriesProvided", page.categoriesProvided)
         .put("filtersProvided", page.filtersProvided)
     val catArray = org.json.JSONArray()
@@ -295,14 +296,21 @@ private fun decodeCatalogPageDisk(root: JSONObject): CatalogPage? {
             if (filters.isNotEmpty()) sourceFilters[catId] = filters
         }
     }
+    val rawPage = root.optInt("page", 1).coerceAtLeast(1)
+    val rawCount = root.optInt("pageCount", 1)
+    val savedKnown = if (root.has("pageCountKnown")) root.optBoolean("pageCountKnown", true) else true
+    // 自愈旧版磁盘缓存中遗留的 2147483647 等哨兵值，无需清缓存即可生效。
+    val pageCountKnown = savedKnown && rawCount in 1 until CATALOG_PAGE_COUNT_SENTINEL
+    val pageCount = if (pageCountKnown) rawCount.coerceAtLeast(rawPage) else rawPage
     return CatalogPage(
         categories = categories,
         media = media,
-        page = root.optInt("page", 1),
-        pageCount = root.optInt("pageCount", 1).coerceAtLeast(1),
+        page = rawPage,
+        pageCount = pageCount,
         categoriesProvided = root.optBoolean("categoriesProvided", categories.isNotEmpty()),
         sourceFilters = sourceFilters,
         filtersProvided = root.optBoolean("filtersProvided", sourceFilters.isNotEmpty()),
+        pageCountKnown = pageCountKnown,
     )
 }
 

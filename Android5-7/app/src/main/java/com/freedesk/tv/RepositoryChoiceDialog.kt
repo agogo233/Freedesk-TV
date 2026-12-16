@@ -31,7 +31,8 @@ import kotlinx.coroutines.launch
     val density = LocalDensity.current; val close = remember { FocusRequester() }; val body = remember { FocusRequester() }; val first = remember { FocusRequester() }
     val list = rememberLazyListState(); val scope = rememberCoroutineScope(); var bodyFocused by remember { mutableStateOf(false) }
     TvDialog(onDismissRequest = dismiss) { CompositionLocalProvider(LocalDensity provides density) {
-        Column(Modifier.widthIn(max = 760.dp).heightIn(max = 600.dp).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TvGlassDialogSurface(Modifier.widthIn(max = 760.dp).heightIn(max = 600.dp)) {
+        Column(Modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
             Text("选择当前管理仓库", color = Ink, fontSize = 25.sp)
             LazyColumn(Modifier.weight(1f).fillMaxWidth()
                 .dialogReadingFocus(bodyFocused).padding(4.dp)
@@ -55,6 +56,7 @@ import kotlinx.coroutines.launch
                 } }
             }
             TvAction("关闭", Modifier.focusRequester(close).focusProperties { up = body }, onClick = dismiss)
+        }
         }
         LaunchedEffect(Unit) { close.requestFocus() }
     } }

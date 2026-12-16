@@ -2,8 +2,15 @@ package com.freedesk.tv
 
 import android.view.ViewGroup
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.border
 import androidx.compose.foundation.background
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
@@ -23,7 +30,10 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.semantics.semantics
@@ -70,8 +80,10 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
 
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 @Composable internal fun PlaybackScreen(controller: MediaController, pickLyrics: (String) -> Unit, lyricsRevision: Int, onExit: () -> Unit, onChannelStep: (Int) -> Unit, safeInset: Int = 0, pickArtwork: (String) -> Unit = {}, artworkRevision: Int = 0, lyricsOnline: MusicLyricsOnline? = null, artworkOnline: MusicArtworkOnline? = null, pickSubtitle: (String) -> Unit = {}, subtitleRevision: Int = 0, liveSources: List<Source> = emptyList(), liveChannels: List<Media> = emptyList(), requestNotifications: () -> Unit = {}, sessionError: String = "", onClearSessionError: () -> Unit = {}) {
-    var visible by rememberSaveable { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.extras?.getString("domain") != "live") }
+    // 点播与直播起播默认保持纯净无打扰画面（按遥控任意键唤出控制条，解析失败时自动弹出）；仅音乐界面默认展示控制区。
+    var visible by rememberSaveable { mutableStateOf(controller.currentMediaItem?.mediaMetadata?.extras?.getString("domain") == "music") }
     var panel by rememberSaveable { mutableStateOf("") }
+    var panConfigState by remember { mutableStateOf<Pair<PanConfigRequest, () -> Unit>?>(null) }
     var panelParents by rememberSaveable { mutableStateOf<List<String>>(emptyList()) }
     var moreAnchor by rememberSaveable { mutableStateOf("") }
     val moreListState = rememberLazyListState()
@@ -84,16 +96,56 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     }
     var status by remember { mutableStateOf("") }
     var channelNotice by remember { mutableStateOf("") }
-    var resize by rememberSaveable { mutableIntStateOf(AspectRatioFrameLayout.RESIZE_MODE_FIT) }
-    var queueVersion by remember { mutableIntStateOf(0) }
-    var currentItem by remember(controller) { mutableStateOf(controller.currentMediaItem) }
-    var seekPreview by remember(currentItem?.mediaId) { mutableStateOf<Long?>(null) }
-    var lastInteraction by remember { mutableLongStateOf(0) }
+    var topBannerText by remember { mutableStateOf("") }
+    var topBannerKey by remember { mutableIntStateOf(0) }
+    LaunchedEffect(topBannerKey) {
+        if (topBannerText.isNotBlank()) {
+            delay(4000L)
+            topBannerText = ""
+        }
+    }
     val playbackPreferences = rememberPlaybackPreferences()
     val playbackEdit = rememberPlaybackPreferenceEditor(playbackPreferences)
     val preferenceRevision by PlaybackPreferences.revision.collectAsState()
     val seekStep = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.seekStep].takeIf { it in listOf(5, 10, 30) } ?: 10 }
-    val hideSeconds = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.hideSeconds].takeIf { it in listOf(0, 3, 5, 10) } ?: 5 }
+    val hideSeconds = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.hideSeconds].takeIf { it in listOf(0, 3, 5, 6, 10) } ?: 6 }
+    val aspectMode = remember(playbackPreferences, preferenceRevision) { PlaybackAspectMode.fromKey(playbackPreferences[PlaybackPreferences.aspectMode]) }
+    val bufferPreset = remember(playbackPreferences, preferenceRevision) { PlaybackBufferPreset.fromKey(playbackPreferences[PlaybackPreferences.bufferPreset]) }
+    val multiThreadRange = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.multiThreadRange] }
+    val showSpeedHudWhenHidden = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.showSpeedHudWhenHidden] }
+    val showMiniProgressWhenHidden = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.showMiniProgressWhenHidden] }
+    val danmakuEnabled = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.danmakuEnabled] }
+    val danmakuArea = remember(playbackPreferences, preferenceRevision) { DanmakuArea.fromKey(playbackPreferences[PlaybackPreferences.danmakuArea]) }
+    val danmakuAlpha = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.danmakuAlpha].coerceIn(50, 100) }
+    val danmakuFontSize = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.danmakuFontSize].coerceIn(18, 36) }
+    val danmakuSpeedPct = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.danmakuSpeedPct].coerceIn(60, 160) }
+    val danmakuFilterSpecial = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.danmakuFilterSpecial] }
+    val audioOffsetMs = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.audioOffsetMs].coerceIn(-2000, 2000) }
+    val audioDecoderMode = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.audioDecoderMode] }
+    val hdrColorMode = remember(playbackPreferences, preferenceRevision) { HdrColorMode.fromKey(playbackPreferences[PlaybackPreferences.hdrColorMode]) }
+    val subtitleStylePreset = remember(playbackPreferences, preferenceRevision) { SubtitleStylePreset.fromKey(playbackPreferences[PlaybackPreferences.subtitleStylePreset]) }
+    LaunchedEffect(audioOffsetMs) { AudioSyncController.setOffsetMs(audioOffsetMs) }
+    var skipWebDavStatus by remember { mutableStateOf("") }
+    var danmakuItems by remember { mutableStateOf<List<DanmakuItem>>(emptyList()) }
+    var danmakuSummary by remember { mutableStateOf("") }
+    var danmakuSearching by remember { mutableStateOf(false) }
+    var danmakuSearchTrigger by remember { mutableIntStateOf(0) }
+    var danmakuLoadedKey by remember { mutableStateOf("") }
+    val skipRevision by SkipMemoryStore.revision.collectAsState()
+    var skipToastIntroMs by remember { mutableLongStateOf(0L) }
+    var skipToastKey by remember { mutableIntStateOf(0) }
+    var skippedIntroItemId by remember { mutableStateOf("") }
+    var skippedOutroItemId by remember { mutableStateOf("") }
+    LaunchedEffect(skipToastKey) {
+        if (skipToastIntroMs > 0L) {
+            delay(4_000L)
+            skipToastIntroMs = 0L
+        }
+    }
+    var queueVersion by remember { mutableIntStateOf(0) }
+    var currentItem by remember(controller) { mutableStateOf(controller.currentMediaItem) }
+    var seekPreview by remember(currentItem?.mediaId) { mutableStateOf<Long?>(null) }
+    var lastInteraction by remember { mutableLongStateOf(0) }
     val progressFocus = remember { FocusRequester() }
     var playbackInfo by remember { mutableStateOf<android.os.Bundle?>(null) }
     var equalizerDraft by remember { mutableStateOf<android.os.Bundle?>(null) }
@@ -113,9 +165,17 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     val audioFocus = remember { FocusRequester() }
     val subtitleFocus = remember { FocusRequester() }
     val qualityFocus = remember { FocusRequester() }
+    val episodesFocus = remember { FocusRequester() }
+    val fastSwitchFocus = remember { FocusRequester() }
+    val speedFocus = remember { FocusRequester() }
+    val skipFocus = remember { FocusRequester() }
+    val danmakuFocus = remember { FocusRequester() }
+    val aspectFocus = remember { FocusRequester() }
     val controlTargets = remember { mapOf("pause" to pauseFocus, "canvas" to canvasFocus, "queue" to queueFocus,
         "channel" to channelFocus, "liveLine" to liveLineFocus, "more" to moreFocus, "programme" to programmeFocus,
-        "audio" to audioFocus, "subtitle" to subtitleFocus, "quality" to qualityFocus) }
+        "audio" to audioFocus, "subtitle" to subtitleFocus, "quality" to qualityFocus, "episodes" to episodesFocus,
+        "fastSwitch" to fastSwitchFocus, "speed" to speedFocus, "skip" to skipFocus, "danmaku" to danmakuFocus,
+        "aspect" to aspectFocus) }
     var controlsAnchor by rememberSaveable { mutableStateOf("") }
     val controlsFocus = controlTargets[controlsAnchor]
     fun openPanel(name: String, origin: FocusRequester) {
@@ -251,6 +311,33 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     }
     val currentEpisode = originalEpisode(currentItem)
     val currentLine = currentItem?.mediaMetadata?.extras?.getString("line").orEmpty()
+    val skipMemory = remember(currentMedia?.title, live, music, skipRevision) {
+        if (!live && !music && currentMedia != null) SkipMemoryStore.get(currentMedia.title) else null
+    }
+    val activeIntroMs = if (skipMemory?.enabled == true) skipMemory.introMs else 0L
+    val activeOutroMs = if (skipMemory?.enabled == true) skipMemory.outroMs else 0L
+    val currentLineObj = remember(currentMedia, currentLine) {
+        currentMedia?.lines?.firstOrNull { it.name == currentLine } ?: currentMedia?.lines?.firstOrNull()
+    }
+    val currentEpisodeIdx = remember(currentLineObj, currentEpisode) {
+        currentLineObj?.episodes?.indexOfFirst { it.url == currentEpisode.url && it.name == currentEpisode.name }
+            ?.takeIf { it >= 0 }
+            ?: currentLineObj?.episodes?.indexOfFirst { it.name == currentEpisode.name }
+            ?: -1
+    }
+    val prevEpisode = if (!live && !music && currentEpisodeIdx > 0) currentLineObj?.episodes?.getOrNull(currentEpisodeIdx - 1) else null
+    val nextEpisode = if (!live && !music && currentEpisodeIdx >= 0) currentLineObj?.episodes?.getOrNull(currentEpisodeIdx + 1) else null
+    fun switchVodEpisode(targetMedia: Media, targetLine: PlayLine, targetEpisode: Episode, startPosMs: Long = 0L) {
+        checkPlaybackSource({
+            val remote = readPlaybackSource(targetMedia.sourceId)?.let { it.kind in setOf(3, 4) && it.supported && it.enabled } == true
+            remote || targetEpisode.url.startsWith("content:") || runCatching { CatalogParser.httpUrl(targetEpisode.url) }.isSuccess
+        }) { allowed ->
+            if (!allowed) { status = "此剧集需要额外解析运行时，请返回选择其他线路"; return@checkPlaybackSource }
+            controller.setMediaItem(playbackItem(targetMedia, targetEpisode, targetLine.name), startPosMs.coerceAtLeast(0L))
+            controller.prepare(); controller.play()
+            panelParents = emptyList(); panel = ""
+        }
+    }
     val songId = currentMedia?.id.orEmpty()
     var refreshAsset by remember(payload) { mutableStateOf("") }
     var artwork by remember(payload) { mutableStateOf("") }
@@ -338,6 +425,13 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     }
     fun goBack() {
         sourceAction?.cancel()
+        if (panel.isBlank() && skipToastIntroMs > 0L) {
+            skipToastIntroMs = 0L
+            if (controller.canSeekInCurrentItem()) controller.seekTo(0L)
+            topBannerText = "已撤销片头跳过，回到 00:00"
+            topBannerKey++
+            return
+        }
         // 若点播尚未进入播放（获取不到时长/解析中/解析失败），单次返回直接中断并退出，不再先隐藏控制条留纯黑屏。
         if (panel.isBlank() && seekPreview == null && !music && !live && (currentItem == null || (!playing && duration <= 0L))) {
             exitPlayback(stop = true)
@@ -353,6 +447,7 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     BackHandler { goBack() }
     DisposableEffect(controller) {
         var lastLiveNotice = controller.currentMediaItem?.mediaMetadata?.extras?.getString("liveNotice").orEmpty()
+        var lastAudioFallbackNotice = ""
         fun trackRetryItem(item: androidx.media3.common.MediaItem) {
             if (retrySourceDigest == null || item.mediaId != retryItem?.mediaId) {
                 retrySourceDigest?.cancel()
@@ -383,9 +478,30 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                     if (notice.startsWith("正在恢复直播")) channelNotice = notice
                     else if (notice.startsWith("直播未能") || notice.startsWith("时移中断") ||
                         notice.startsWith("线路已锁定") || notice.startsWith("直播来源已变化")) visible = true
-                    else if (player.currentMediaItem?.mediaMetadata?.extras?.getString("domain") != "live") visible = true
+                    else if (player.currentMediaItem?.mediaMetadata?.extras?.getString("domain") != "live") {
+                        // 自动换线、画质平滑降档、网络静默重连均静默完成，不弹出打扰观影的资源提示条；仅明确失败时才提示。
+                        if (notice.contains("失败") || notice.contains("无法播放")) {
+                            visible = true
+                            topBannerText = notice
+                            topBannerKey++
+                        }
+                    }
                 }
                 lastLiveNotice = notice
+                if (events.contains(Player.EVENT_TRACKS_CHANGED) &&
+                    player.currentMediaItem?.mediaMetadata?.extras?.getString("domain") != "music"
+                ) {
+                    val mediaId = player.currentMediaItem?.mediaId.orEmpty()
+                    val audioFallback = detectHighSpecAudioNotice(player.currentTracks)
+                    // 若已自动切换至可用音轨（有声），完全静默不弹窗；仅当全部音轨均不支持（真正无声）时才提示。
+                    val silentAudioOnly = audioFallback.contains("保持画面播放")
+                    val audioNoticeKey = "$mediaId|$audioFallback"
+                    if (silentAudioOnly && audioFallback.isNotBlank() && audioNoticeKey != lastAudioFallbackNotice) {
+                        lastAudioFallbackNotice = audioNoticeKey
+                        topBannerText = audioFallback
+                        topBannerKey++
+                    }
+                }
                 queueVersion++
             }
             override fun onPlaybackStateChanged(state: Int) {
@@ -400,16 +516,81 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
         controller.addListener(listener)
         onDispose { controller.removeListener(listener); retrySourceDigest?.cancel(); sourceAction?.cancel() }
     }
-    // Lyrics and external captions use the same clock even when the controls are hidden.
-    val needsPlaybackProgress = (visible && !liveSidePanelOpen) || music || subtitleFile != null
-    LaunchedEffect(controller, needsPlaybackProgress) {
+    // 弹幕按需检索：默认关闭态不发网络请求、不占内存；仅开启弹幕或点击「手动搜弹幕」时触发。
+    val embeddedDanmakuUrl = currentItem?.mediaMetadata?.extras?.getString("danmakuUrl").orEmpty()
+    LaunchedEffect(danmakuEnabled, currentMedia?.id, currentEpisode.name, embeddedDanmakuUrl, danmakuSearchTrigger, live, music) {
+        val media = currentMedia
+        if (!danmakuEnabled || live || music || media == null) {
+            danmakuItems = emptyList()
+            danmakuSummary = ""
+            danmakuLoadedKey = ""
+            danmakuSearching = false
+            return@LaunchedEffect
+        }
+        val key = "${media.id}|${currentEpisode.name}|$embeddedDanmakuUrl"
+        if (danmakuLoadedKey == key && danmakuSearchTrigger == 0 && danmakuItems.isNotEmpty()) return@LaunchedEffect
+        danmakuSearching = true
+        try {
+            val result = DanmakuRepository.searchByTitle(
+                rawTitle = media.title,
+                episodeName = currentEpisode.name,
+                durationMs = controller.duration.coerceAtLeast(0L),
+                embeddedDanmakuUrl = embeddedDanmakuUrl,
+            )
+            danmakuItems = result.items
+            danmakuSummary = result.label
+            danmakuLoadedKey = key
+            if (result.items.isNotEmpty()) position = controller.currentPosition
+        } catch (c: kotlinx.coroutines.CancellationException) {
+            throw c
+        } catch (e: Throwable) {
+            danmakuSummary = e.message?.take(60) ?: "弹幕检索失败，可稍后点击手动搜弹幕重试"
+        } finally {
+            danmakuSearching = false
+        }
+    }
+    // 纯净观影零轮询守卫：弹幕由内部 60fps VSync 时钟独立驱动，不触发 PlaybackScreen 全屏重组；
+    // 控条隐藏且默认微 HUD/迷你进度条/片尾跳过均未启用时，完全零轮询。
+    val displayHdrCaps = remember(context) { queryDisplayHdrSupport(context) }
+    val selectedVideoFormat = remember(queueVersion, controller) {
+        selectedPlaybackFormat(controller.currentTracks, C.TRACK_TYPE_VIDEO)
+    }
+    val activeColorTransform = remember(music, selectedVideoFormat, displayHdrCaps, hdrColorMode) {
+        if (music) VideoColorTransform.NONE
+        else decideVideoColorTransform(selectedVideoFormat, displayHdrCaps, hdrColorMode)
+    }
+    val useGlColorCorrection = !music && activeColorTransform != VideoColorTransform.NONE
+    val danmakuActive = !live && !music && danmakuEnabled && danmakuItems.isNotEmpty()
+    val needsPlaybackProgress = (visible && !liveSidePanelOpen) || music || subtitleFile != null ||
+        (!live && !music && (showMiniProgressWhenHidden || activeIntroMs > 0L || activeOutroMs > 0L))
+    val needsTelemetry = !music && !liveSidePanelOpen && (visible || showSpeedHudWhenHidden)
+    val (speedLabel, clockLabel) = rememberPlayerTelemetry(needsTelemetry)
+    LaunchedEffect(controller, needsPlaybackProgress, activeIntroMs, activeOutroMs, autoNext, currentMedia?.id, nextEpisode?.url) {
         if (!needsPlaybackProgress) return@LaunchedEffect
         while (true) {
             position = controller.currentPosition
             duration = controller.duration
             liveWindowSeekable = controller.isCurrentMediaItemLive && controller.isCurrentMediaItemSeekable
             seekButtonsEnabled = controller.canSeekInCurrentItem()
-            delay(500)
+            val itemId = controller.currentMediaItem?.mediaId.orEmpty()
+            if (!live && !music && itemId.isNotBlank() && controller.isPlaying && duration > 30_000L) {
+                if (activeIntroMs > 0L && activeIntroMs < duration - 10_000L && position in 0L until (activeIntroMs - 1_500L) && skippedIntroItemId != itemId) {
+                    skippedIntroItemId = itemId
+                    controller.seekTo(activeIntroMs)
+                    skipToastIntroMs = activeIntroMs
+                    skipToastKey++
+                }
+                if (autoNext && activeOutroMs > 0L && duration > 60_000L && position >= duration - activeOutroMs && skippedOutroItemId != itemId) {
+                    val media = currentMedia
+                    val line = currentLineObj
+                    val next = nextEpisode
+                    if (media != null && line != null && next != null) {
+                        skippedOutroItemId = itemId
+                        switchVodEpisode(media, line, next, 0L)
+                    }
+                }
+            }
+            delay(500L)
         }
     }
     LaunchedEffect(visible, panel, playing, lastInteraction, seekPreview, status, hideSeconds, music) {
@@ -432,7 +613,7 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
         val target = controlsFocus?.takeUnless { it === canvasFocus } ?: pauseFocus
         if (!runCatching { target.requestFocus() }.getOrDefault(false)) {
             // At large text scales the pause button may start outside the small viewport.
-            controlRow.scrollToItem(if (showSeekControls) 1 else 0)
+            controlRow.scrollToItem(if (!music && !live && prevEpisode != null) 1 else 0)
             withFrameNanos { }
             runCatching { pauseFocus.requestFocus() }
         }
@@ -449,6 +630,9 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             catch (_: Exception) { playbackInfo = null }
             delay(1000)
         }
+    }
+    LaunchedEffect(sessionError) {
+        if (sessionError.isNotBlank()) visible = true
     }
     LaunchedEffect(channelNotice) { if (channelNotice.isNotBlank()) { delay(3000); channelNotice = "" } }
     LaunchedEffect(payload) { if (panel in setOf("在线歌词候选", "在线封面候选")) closePanel() }
@@ -493,6 +677,14 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
         } else if (!visible && live && event.key in listOf(Key.DirectionCenter, Key.Enter)) {
             if (event.type == KeyEventType.KeyUp) { visible = true; lastInteraction++ }
             true
+        } else if (event.nativeKeyEvent.keyCode == android.view.KeyEvent.KEYCODE_MENU) {
+            if (event.type == KeyEventType.KeyUp && panel.isBlank()) {
+                openPanel("更多", canvasFocus)
+            }
+            true
+        } else if (!visible && !live && !music && event.type == KeyEventType.KeyDown && event.key == Key.DirectionUp && currentMedia != null) {
+            openPanel("选集", canvasFocus)
+            true
         } else if (!visible && event.type == KeyEventType.KeyDown && event.key in listOf(Key.DirectionUp, Key.DirectionDown, Key.DirectionLeft, Key.DirectionRight, Key.DirectionCenter, Key.Enter)) {
             canvasGesture = event.nativeKeyEvent.keyCode
             if (event.key in listOf(Key.DirectionLeft, Key.DirectionRight) && controller.isCurrentMediaItemSeekable) {
@@ -503,17 +695,162 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             visible = true; true
         } else false
     }.focusable()) {
-        key(compatibilityOutput && !music) { AndroidView(factory = { context -> videoPlayerView(context, compatibilityOutput && !music).apply {
-            useController = false; player = controller; isFocusable = false
-            descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
-        } }, modifier = Modifier.fillMaxSize(), update = { view ->
-            if (view.player !== controller) view.player = controller
-            if (view.resizeMode != resize) view.resizeMode = resize
-            if (videoSurface !== view.videoSurfaceView) videoSurface = view.videoSurfaceView
-        }, onRelease = { if (videoSurface === it.videoSurfaceView) videoSurface = null; it.player = null }) }
+        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            if (useGlColorCorrection) {
+                key("gl-hdr-correct") {
+                    AndroidView(
+                        factory = { ctx ->
+                            HdrColorCorrectingVideoView(ctx).apply {
+                                attachPlayer(controller)
+                            }
+                        },
+                        modifier = Modifier.fillMaxSize(),
+                        update = { view ->
+                            view.attachPlayer(controller)
+                            view.updateConfig(
+                                transform = activeColorTransform,
+                                aspectMode = aspectMode,
+                                videoSize = controller.videoSize,
+                                colorSpace = selectedVideoFormat?.colorInfo?.colorSpace ?: androidx.media3.common.Format.NO_VALUE,
+                                colorRange = selectedVideoFormat?.colorInfo?.colorRange ?: androidx.media3.common.Format.NO_VALUE,
+                            )
+                            if (videoSurface !== view) videoSurface = view
+                        },
+                        onRelease = { view ->
+                            if (videoSurface === view) videoSurface = null
+                            view.releaseResources()
+                        },
+                    )
+                }
+            } else {
+                key(compatibilityOutput && !music) { AndroidView(factory = { context -> videoPlayerView(context, compatibilityOutput && !music).apply {
+                    useController = false; player = controller; isFocusable = false
+                    descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+                } }, modifier = aspectModeContainerModifier(aspectMode), update = { view ->
+                    if (view.player !== controller) view.player = controller
+                    applyPlaybackAspectMode(view, aspectMode)
+                    if (videoSurface !== view.videoSurfaceView) videoSurface = view.videoSurfaceView
+                }, onRelease = { if (videoSurface === it.videoSurfaceView) videoSurface = null; it.player = null }) }
+            }
+        }
+        if (danmakuActive) {
+            DanmakuOverlay(
+                enabled = true,
+                items = danmakuItems,
+                playing = playing,
+                playbackSpeed = controller.playbackParameters.speed,
+                positionProvider = { controller.currentPosition },
+                area = danmakuArea,
+                alphaPercent = danmakuAlpha,
+                fontSizeSp = danmakuFontSize,
+                speedPercent = danmakuSpeedPct,
+                filterSpecial = danmakuFilterSpecial,
+                modifier = Modifier.align(Alignment.TopStart).padding(top = safeInset.dp),
+            )
+        }
+        val topItem = currentItem ?: retryItem
+        val topTitle = (topItem?.mediaMetadata?.title?.toString() ?: "正在播放") +
+            if (playbackDomain == "vod" && currentEpisode.name.isNotBlank()) " · ${currentEpisode.name}" else ""
+        val topSub = if (live) {
+            liveRoute?.message?.takeIf(String::isNotBlank) ?: currentLine.ifBlank { "实时直播" }
+        } else {
+            listOfNotNull(currentLine.takeIf(String::isNotBlank), aspectMode.takeIf { it != PlaybackAspectMode.FIT }?.label).joinToString(" · ")
+        }
+        val topVideoBadge = if (!music && currentItem != null) {
+            val size = controller.videoSize
+            val tracks = controller.currentTracks
+            remember(size, tracks, activeColorTransform) {
+                currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO), activeColorTransform)
+            }
+        } else ""
+        val topAudioBadge = if (!music && currentItem != null) {
+            val tracks = controller.currentTracks
+            remember(tracks) {
+                val fmt = selectedPlaybackFormat(tracks, C.TRACK_TYPE_AUDIO)
+                val codec = when {
+                    fmt?.sampleMimeType?.contains("eac3", true) == true -> "E-AC3"
+                    fmt?.sampleMimeType?.contains("ac3", true) == true -> "AC-3"
+                    fmt?.sampleMimeType?.contains("truehd", true) == true -> "TrueHD"
+                    fmt?.sampleMimeType?.contains("dts", true) == true -> "DTS"
+                    fmt?.sampleMimeType?.contains("mp4a", true) == true -> "AAC"
+                    fmt?.sampleMimeType?.contains("opus", true) == true -> "Opus"
+                    else -> ""
+                }
+                val ch = when (fmt?.channelCount) { 6 -> "5.1"; 8 -> "7.1"; 2 -> "2.0"; else -> "" }
+                listOf(codec, ch).filter(String::isNotBlank).joinToString(" ")
+            }
+        } else ""
+        val bufferedAheadSec = if (duration > 0L) ((controller.bufferedPosition - position).coerceAtLeast(0L) / 1000L) else 0L
+        if (!music) {
+            PlayerTopGlassCapsules(
+                visible = visible && !liveSidePanelOpen && panel.isBlank(),
+                title = topTitle,
+                subtitle = topSub,
+                videoBadge = topVideoBadge,
+                audioBadge = topAudioBadge,
+                live = live,
+                speedLabel = speedLabel,
+                bufferedAheadSec = bufferedAheadSec,
+                clockLabel = clockLabel,
+                safeInset = safeInset,
+                modifier = Modifier.align(Alignment.TopCenter),
+            )
+            if (!visible && !liveSidePanelOpen && panel.isBlank()) {
+                PlayerHiddenMinimalHud(
+                    showSpeedHud = showSpeedHudWhenHidden,
+                    showMiniProgress = showMiniProgressWhenHidden,
+                    speedLabel = speedLabel,
+                    clockLabel = clockLabel,
+                    position = position,
+                    duration = duration,
+                    safeInset = safeInset,
+                )
+            }
+            SkipIntroUndoToast(
+                introMs = skipToastIntroMs,
+                visible = skipToastIntroMs > 0L && panel.isBlank(),
+                controlsVisible = visible && !liveSidePanelOpen,
+                safeInset = safeInset,
+            )
+        }
         Box(Modifier.matchParentSize().semantics { contentDescription = "播放画面，轻点显示或隐藏控件" }
             .pointerInput(Unit) { detectTapGestures { lastInteraction++; visible = !visible } })
+        // 起播解析或缓冲且未展开控制条时，仅显示极简无弹窗感的居中轻量文字，出帧即隐、零静置重绘。
+        if (!music && !visible && !liveSidePanelOpen && panel.isBlank() && sessionError.isBlank() &&
+            (currentItem == null || status == "缓冲中…")
+        ) {
+            Text(
+                "缓冲中…",
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0x8812100E))
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+                color = Color(0xFFEAE1D3),
+                fontSize = 15.sp,
+                fontWeight = FontWeight.Medium,
+            )
+        }
         if (live && !visible && !liveSidePanelOpen && channelNotice.isNotBlank()) Text(channelNotice, Modifier.align(Alignment.TopStart).padding(24.dp), color = Amber, fontSize = 20.sp)
+        AnimatedVisibility(
+            visible = topBannerText.isNotBlank() && !liveSidePanelOpen,
+            modifier = Modifier.align(Alignment.TopCenter).padding(top = 24.dp, start = 36.dp, end = 36.dp),
+            enter = if (LocalReduceMotion.current) EnterTransition.None else fadeIn(tween(180)),
+            exit = if (LocalReduceMotion.current) ExitTransition.None else fadeOut(tween(220)),
+        ) {
+            Row(
+                Modifier
+                    .clip(RoundedCornerShape(24.dp))
+                    .background(Color(0xE014110E))
+                    .border(1.dp, Color(0xFFE5A93C).copy(alpha = 0.65f), RoundedCornerShape(24.dp))
+                    .padding(horizontal = 18.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                ActionIcon(ActionGlyph.INFO, Color(0xFFF3C669), Modifier.size(18.dp))
+                Text(topBannerText, color = Color(0xFFF7F4EE), fontSize = 15.sp, fontWeight = FontWeight.Medium, maxLines = 2)
+            }
+        }
         if (music) Row(Modifier.align(Alignment.Center).padding(start = 40.dp, end = 40.dp, bottom = 100.dp), horizontalArrangement = Arrangement.spacedBy(32.dp), verticalAlignment = Alignment.CenterVertically) {
             Column(Modifier.width(240.dp), horizontalAlignment = Alignment.CenterHorizontally) {
             if (artwork.isNotBlank()) coil.compose.AsyncImage(model = artwork, contentDescription = "当前曲目封面", modifier = Modifier.size(144.dp))
@@ -544,26 +881,102 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
         }
         val activeSubtitle = if (music || subtitleFile == null) null else if (controller.isCurrentMediaItemLive) null else subtitleFile?.active(position, subtitleOffset)
         if (activeSubtitle != null) Box(Modifier.align(Alignment.BottomCenter).padding(start = 72.dp, end = 72.dp, bottom = (if (visible) maxOf(subtitleBottom, 200) else subtitleBottom).dp)) {
-            Text(activeSubtitle.text, color = Color.White, fontSize = subtitleSize.sp, fontWeight = FontWeight.Medium,
-                modifier = Modifier.background(Color(0xAA000000), RoundedCornerShape(8.dp)).padding(horizontal = 16.dp, vertical = 8.dp))
+            val (subBg, subColor, subShadow) = when (subtitleStylePreset) {
+                SubtitleStylePreset.OUTLINE -> Triple(
+                    Color.Transparent,
+                    Color.White,
+                    Shadow(color = Color.Black.copy(alpha = 0.95f), offset = Offset(2.5f, 2.5f), blurRadius = 6f),
+                )
+                SubtitleStylePreset.CINEMA_GOLD -> Triple(
+                    Color(0x66000000),
+                    Color(0xFFF8DDA0),
+                    Shadow(color = Color.Black.copy(alpha = 0.92f), offset = Offset(2f, 2f), blurRadius = 5f),
+                )
+                SubtitleStylePreset.BOX -> Triple(
+                    Color(0xA6000000),
+                    Color.White,
+                    Shadow(color = Color.Black.copy(alpha = 0.7f), offset = Offset(1f, 1f), blurRadius = 2f),
+                )
+            }
+            Text(
+                activeSubtitle.text,
+                style = TextStyle(
+                    color = subColor,
+                    fontSize = subtitleSize.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    shadow = subShadow,
+                ),
+                modifier = Modifier
+                    .background(subBg, RoundedCornerShape(10.dp))
+                    .padding(horizontal = 18.dp, vertical = 8.dp),
+            )
         }
-        PlayerChrome(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), visible && !liveSidePanelOpen, safeInset) {
+        PlayerChrome(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), visible && panel.isBlank() && !liveSidePanelOpen, safeInset) {
             val item = currentItem ?: retryItem
             val title = (item?.mediaMetadata?.title?.toString() ?: "正在播放") +
-                if (playbackDomain == "vod") " · ${originalEpisode(item).name}" else ""
+                if (playbackDomain == "vod" && currentEpisode.name.isNotBlank()) " · ${currentEpisode.name}" else ""
             val badge = if (!music && currentItem != null) {
                 val size = controller.videoSize
                 val tracks = controller.currentTracks
-                remember(size, tracks) { currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO)) }
+                remember(size, tracks, activeColorTransform) {
+                    currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO), activeColorTransform)
+                }
             } else ""
-            PlayerHeading(title, badge, position, duration)
+            if (music) {
+                PlayerHeading(title, badge, position, duration)
+            } else {
+                // 对齐概念图 01 / 06 底部控制舱元数据行：左徽章 + 右时间 / 直播状态
+                val filteredAds = remember(visible, currentItem?.mediaId) { M3u8AdFilterTelemetry.recentRemovedCount() }
+                val multiThreadActive = remember(visible, currentItem?.mediaId) { SegmentedRangeTelemetry.isRecentlyActive() }
+                Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Row(
+                        Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    ) {
+                        if (badge.isNotBlank()) {
+                            Text(
+                                badge,
+                                Modifier.clip(RoundedCornerShape(999.dp)).background(Color(0x33D8A24A)).border(1.dp, Color(0x7AE5B358), RoundedCornerShape(999.dp)).padding(horizontal = 9.dp, vertical = 3.dp),
+                                color = Color(0xFFF8DDA0), fontSize = 12.sp, fontWeight = FontWeight.SemiBold, maxLines = 1,
+                            )
+                        }
+                        if (!live && multiThreadActive) {
+                            Text(
+                                "多线程 4× 加速",
+                                Modifier.clip(RoundedCornerShape(999.dp)).background(Color(0x1AFFF8E8)).border(1.dp, Color(0x38FFF3D1), RoundedCornerShape(999.dp)).padding(horizontal = 9.dp, vertical = 3.dp),
+                                color = Color(0xFFEAE1D3), fontSize = 12.sp, maxLines = 1,
+                            )
+                        }
+                        if (!live && filteredAds > 0) {
+                            Text(
+                                "已过滤 $filteredAds 段广告",
+                                Modifier.clip(RoundedCornerShape(999.dp)).background(Color(0x2E4AC48A)).border(1.dp, Color(0x7062E0A4), RoundedCornerShape(999.dp)).padding(horizontal = 9.dp, vertical = 3.dp),
+                                color = Color(0xFFA6F4CC), fontSize = 12.sp, maxLines = 1,
+                            )
+                        }
+                        if (!live) {
+                            Text("左右键快退/快进 ${seekStep} 秒", color = Muted, fontSize = 13.sp, maxLines = 1)
+                        } else {
+                            Text(liveRoute?.message?.ifBlank { "多路并发优选就绪" } ?: "多路并发优选就绪", color = Muted, fontSize = 13.sp, maxLines = 1)
+                        }
+                    }
+                    if (live) {
+                        Text("● 实时直播中", color = Color(0xFFA6F4CC), fontSize = 15.sp, fontWeight = FontWeight.SemiBold)
+                    } else {
+                        Text("${timeLabel(position)} / ${timeLabel(duration)}", color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                    }
+                }
+            }
             if (sessionError.isNotBlank() && (currentItem == null || controller.mediaItemCount == 0 || controller.playbackState == Player.STATE_IDLE)) {
                 Text(sessionError, color = Amber)
-            } else if (currentItem == null && retryMedia != null && !music && !live) {
-                Text("尚未进入播放，系统已自动轮询可用解析器，可重试或更换线路", color = Amber)
             }
             if (status.isNotBlank() && !(status == "播放结束" && (sessionError.isNotBlank() || currentItem == null))) {
-                Text(status, fontSize = 16.sp, color = Amber)
+                Text(status, fontSize = 15.sp, color = Amber)
             }
             val originalNotice = currentItem?.mediaMetadata?.extras?.getString("liveNotice").orEmpty()
             val liveNotice = when {
@@ -571,10 +984,15 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                 originalNotice.startsWith("正在恢复直播") && liveRoute?.firstFrame == true -> "已切换备用线路"
                 else -> originalNotice
             }
-            if (liveNotice.isNotBlank()) Text(liveNotice, fontSize = 16.sp, color = Amber)
-            currentItem?.mediaMetadata?.extras?.getString("nextNotice")?.let { Text(it, fontSize = 16.sp, color = Amber) }
-            PlaybackTimeline(controller, position, duration, seekStep * 1000L, live, seekPreview,
-                { seekPreview = it }, progressFocus, pauseFocus) { lastInteraction++ }
+            if (liveNotice.isNotBlank()) Text(liveNotice, fontSize = 15.sp, color = Amber)
+            currentItem?.mediaMetadata?.extras?.getString("nextNotice")
+                ?.takeIf { it.contains("失败") || it.contains("无法播放") }
+                ?.let { Text(it, fontSize = 15.sp, color = Amber) }
+            if (!live || liveWindowSeekable) {
+                PlaybackTimeline(controller, position, duration, seekStep * 1000L, live, seekPreview,
+                    { seekPreview = it }, progressFocus, pauseFocus, { lastInteraction++ },
+                    introSkipMs = activeIntroMs, outroSkipMs = activeOutroMs)
+            }
             fun retryCurrentPlayback() {
                 val target = retryItem
                 val sourceDigest = retrySourceDigest
@@ -599,96 +1017,196 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                     controller.prepare(); controller.play()
                 }
             }
-            LazyRow(state = controlRow, contentPadding = PaddingValues(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (showSeekControls) item { TvAction("快退${seekStep}秒", enabled = seekButtonsEnabled) {
-                    if (controller.canSeekInCurrentItem()) playbackSeekTarget(controller.currentPosition, -seekStep * 1000L, controller.duration)?.let(controller::seekTo)
-                    lastInteraction++
-                } }
-                item { TvAction(if (playing) "暂停" else "播放", Modifier.focusRequester(pauseFocus).focusProperties { up = progressFocus }, primary = true) {
-                    if (controller.isPlaying) controller.pause()
-                    else if (currentItem == null && retryItem != null && !music) {
-                        retryCurrentPlayback()
-                    } else {
-                        // A process-restored video is intentionally idle. Re-submit it through
-                        // MediaController so dynamic sources are resolved only after this action.
-                        if (controller.playbackState == Player.STATE_IDLE && !music) {
-                            val item = currentItem
-                            checkPlaybackSource({ if (payload != null && payload == retryPayload) description.await() else null }) { media ->
-                                if (controller.currentMediaItem?.mediaId != item?.mediaId || controller.playbackState != Player.STATE_IDLE) return@checkPlaybackSource
-                                if (media != null) {
-                                    val episode = originalEpisode(item)
-                                    if (live) controller.setMediaItem(retryLiveItem(media, episode, currentLine))
-                                    else controller.setMediaItem(playbackItem(media, episode, currentLine), controller.currentPosition.coerceAtLeast(0))
-                                }
-                                controller.prepare(); controller.play()
-                            }
+            val playbackFailed = controller.playerError != null || currentItem == null ||
+                sessionError.isNotBlank() || status.contains("网盘") || status.contains("PLAYER_CONTENT")
+            val panConfigSource = remember(liveSources, currentMedia?.sourceId, playbackFailed) {
+                if (!music && !live && playbackFailed) {
+                    val origin = liveSources.firstOrNull { it.id == currentMedia?.sourceId }?.origin.orEmpty()
+                    findPanConfigSource(liveSources, preferredOrigin = origin)
+                } else null
+            }
+            val liveRouteCount = remember(currentMedia) { if (live && currentMedia != null) liveRouteEntries(currentMedia).size else 0 }
+            val currentSpeed = controller.playbackParameters.speed
+            val speedText = if (currentSpeed == currentSpeed.toInt().toFloat()) "${currentSpeed.toInt()}.0×" else "${currentSpeed}×"
+            LazyRow(
+                state = controlRow,
+                contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                // 1. 点播一级 11 键直达（对齐定稿概念图 01 与用户拍板：左右键直控快进/快退，返回键退出）
+                if (!music && !live) {
+                    item {
+                        TvAction("上一集", enabled = prevEpisode != null, showIcon = false, categoryChip = true) {
+                            val media = currentMedia; val line = currentLineObj; val prev = prevEpisode
+                            if (media != null && line != null && prev != null) switchVodEpisode(media, line, prev, 0L)
+                        }
+                    }
+                    item { TvAction(if (playing) "暂停" else "播放", Modifier.focusRequester(pauseFocus).focusProperties { up = progressFocus }, primary = true, categoryChip = true) {
+                        if (controller.isPlaying) controller.pause()
+                        else if (currentItem == null && retryItem != null) {
+                            retryCurrentPlayback()
                         } else {
+                            if (controller.playbackState == Player.STATE_IDLE) {
+                                val item = currentItem
+                                checkPlaybackSource({ if (payload != null && payload == retryPayload) description.await() else null }) { media ->
+                                    if (controller.currentMediaItem?.mediaId != item?.mediaId || controller.playbackState != Player.STATE_IDLE) return@checkPlaybackSource
+                                    if (media != null) {
+                                        val episode = originalEpisode(item)
+                                        controller.setMediaItem(playbackItem(media, episode, currentLine), controller.currentPosition.coerceAtLeast(0))
+                                    }
+                                    controller.prepare(); controller.play()
+                                }
+                            } else {
+                                controller.play()
+                            }
+                        }
+                    } }
+                    item {
+                        TvAction("下一集", enabled = nextEpisode != null, showIcon = false, categoryChip = true) {
+                            val media = currentMedia; val line = currentLineObj; val next = nextEpisode
+                            if (media != null && line != null && next != null) switchVodEpisode(media, line, next, 0L)
+                        }
+                    }
+                    item {
+                        TvAction("选集", Modifier.focusRequester(episodesFocus), enabled = currentMedia != null, showIcon = false, categoryChip = true) {
+                            openPanel("选集", episodesFocus)
+                        }
+                    }
+                    item {
+                        TvAction("快速换源", Modifier.focusRequester(fastSwitchFocus), primary = true, enabled = currentMedia != null, showIcon = false, categoryChip = true) {
+                            openPanel("快速换源", fastSwitchFocus)
+                        }
+                    }
+                    item {
+                        TvAction(speedText, Modifier.focusRequester(speedFocus), selected = currentSpeed != 1.0f, showIcon = false, categoryChip = true) {
+                            openPanel("倍速", speedFocus)
+                        }
+                    }
+                    item {
+                        TvAction("片头/尾", Modifier.focusRequester(skipFocus), selected = skipMemory?.active == true, enabled = currentMedia != null, showIcon = false, categoryChip = true) {
+                            openPanel("片头片尾", skipFocus)
+                        }
+                    }
+                    item {
+                        TvAction(if (danmakuEnabled) "弹幕 开" else "弹幕 关", Modifier.focusRequester(danmakuFocus), selected = danmakuEnabled, showIcon = false, categoryChip = true) {
+                            openPanel("弹幕", danmakuFocus)
+                        }
+                    }
+                    item { TvAction("字幕", Modifier.focusRequester(subtitleFocus), selected = subtitleFile != null, showIcon = false, categoryChip = true) { openPanel("字幕", subtitleFocus) } }
+                    item { TvAction("音轨", Modifier.focusRequester(audioFocus), showIcon = false, categoryChip = true) { openPanel("音轨", audioFocus) } }
+                    item { TvAction("更多", Modifier.focusRequester(moreFocus), showIcon = false, categoryChip = true) { openPanel("更多", moreFocus) } }
+                }
+                // 2. 直播精简 6 键控制舱（对齐概念图 06）
+                if (!music && live) {
+                    item { TvAction("频道列表", Modifier.focusRequester(pauseFocus).focusRequester(channelFocus), categoryChip = true) { openPanel("频道", channelFocus) } }
+                    item { TvAction(if (liveRouteCount > 0) "线路 ($liveRouteCount)" else "线路", Modifier.focusRequester(liveLineFocus), primary = true, categoryChip = true) { openPanel("直播线路", liveLineFocus) } }
+                    item { TvAction("节目单", Modifier.focusRequester(programmeFocus), categoryChip = true) { openPanel("节目单", programmeFocus) } }
+                    item {
+                        TvAction(aspectMode.label, Modifier.focusRequester(aspectFocus), selected = aspectMode != PlaybackAspectMode.FIT, showIcon = false, categoryChip = true) {
+                            val entries = PlaybackAspectMode.entries
+                            val next = entries[(entries.indexOf(aspectMode) + 1) % entries.size]
+                            playbackEdit.set(PlaybackPreferences.aspectMode, next.key)
+                            topBannerText = "画面比例：${next.label}"
+                            topBannerKey++
+                        }
+                    }
+                    item { TvAction("音轨", Modifier.focusRequester(audioFocus), showIcon = false, categoryChip = true) { openPanel("音轨", audioFocus) } }
+                    if (liveWindowSeekable) item { TvAction("回到直播", categoryChip = true) {
+                        if (controller.isCurrentMediaItemLive && controller.isCurrentMediaItemSeekable) {
+                            val item = controller.currentMediaItem
+                            val route = liveRoute
+                            if (controller.playbackState != Player.STATE_IDLE) controller.seekToDefaultPosition()
+                            else if (route != null && currentMedia != null && item != null) uiScope.launch {
+                                val result = controller.sendCustomCommand(androidx.media3.session.SessionCommand(LIVE_ROUTE_ACTION, android.os.Bundle.EMPTY),
+                                    android.os.Bundle().apply {
+                                        putString("channel", route.channelId); putString("routes", route.routes)
+                                        putString("itemId", item.mediaId); putString("operation", "validateReturnToLive")
+                                    })
+                                val message = withContext(Dispatchers.IO) {
+                                    runCatching {
+                                        val reply = result.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                                        check(reply.resultCode == androidx.media3.session.SessionResult.RESULT_SUCCESS)
+                                        reply.extras.getString("message").orEmpty()
+                                    }.getOrDefault("返回直播未完成，请重试")
+                                }
+                                if (controller.currentMediaItem?.mediaId == item.mediaId && controller.playbackState == Player.STATE_IDLE &&
+                                    screenLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
+                                    if (message.isNotBlank()) status = message
+                                    else {
+                                        controller.setMediaItem(retryLiveItem(currentMedia, originalEpisode(item), currentLine))
+                                        controller.prepare(); controller.play()
+                                    }
+                                }
+                            }
+                            lastInteraction++
+                        }
+                    } }
+                    item { TvAction("更多", Modifier.focusRequester(moreFocus), showIcon = false, categoryChip = true) { openPanel("更多", moreFocus) } }
+                }
+                // 3. 音乐模式保持原完整控制栏
+                if (music) {
+                    item { TvAction(if (playing) "暂停" else "播放", Modifier.focusRequester(pauseFocus).focusProperties { up = progressFocus }, primary = true) {
+                        if (controller.isPlaying) controller.pause() else {
                             if (controller.playbackState == Player.STATE_IDLE) controller.prepare()
                             controller.play()
                         }
-                    }
-                } }
-                if (showSeekControls) item { TvAction("快进${seekStep}秒", enabled = seekButtonsEnabled) {
-                    if (controller.canSeekInCurrentItem()) playbackSeekTarget(controller.currentPosition, seekStep * 1000L, controller.duration)?.let(controller::seekTo)
-                    lastInteraction++
-                } }
-                if (!music && live) item { TvAction("回到直播", enabled = liveWindowSeekable) {
-                    if (controller.isCurrentMediaItemLive && controller.isCurrentMediaItemSeekable) {
-                        val item = controller.currentMediaItem
-                        val route = liveRoute
-                        if (controller.playbackState != Player.STATE_IDLE) controller.seekToDefaultPosition()
-                        else if (route != null && currentMedia != null && item != null) uiScope.launch {
-                            val result = controller.sendCustomCommand(androidx.media3.session.SessionCommand(LIVE_ROUTE_ACTION, android.os.Bundle.EMPTY),
-                                android.os.Bundle().apply {
-                                    putString("channel", route.channelId); putString("routes", route.routes)
-                                    putString("itemId", item.mediaId); putString("operation", "validateReturnToLive")
-                                })
-                            val message = withContext(Dispatchers.IO) {
-                                runCatching {
-                                    val reply = result.get(5, java.util.concurrent.TimeUnit.SECONDS)
-                                    check(reply.resultCode == androidx.media3.session.SessionResult.RESULT_SUCCESS)
-                                    reply.extras.getString("message").orEmpty()
-                                }
-                                    .getOrDefault("返回直播未完成，请重试")
-                            }
-                            if (controller.currentMediaItem?.mediaId == item.mediaId && controller.playbackState == Player.STATE_IDLE &&
-                                screenLifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED)) {
-                                if (message.isNotBlank()) status = message
-                                else {
-                                    controller.setMediaItem(retryLiveItem(currentMedia, originalEpisode(item), currentLine))
-                                    controller.prepare(); controller.play()
-                                }
-                            }
-                        }
-                        lastInteraction++
-                    }
-                } }
-                if (live) {
-                    item { TvAction("频道", Modifier.focusRequester(channelFocus)) { openPanel("频道", channelFocus) } }
-                    item { TvAction("线路", Modifier.focusRequester(liveLineFocus)) { openPanel("直播线路", liveLineFocus) } }
-                    item { TvAction("节目单", Modifier.focusRequester(programmeFocus)) { openPanel("节目单", programmeFocus) } }
-                }
-                if (music) {
+                    } }
                     item { TvAction("上一曲") { controller.seekToPrevious() } }
                     item { TvAction("下一曲") { if (controller.hasNextMediaItem()) controller.seekToNext() else status = "已到队列末尾" } }
                     item { TvAction("队列", Modifier.focusRequester(queueFocus)) { openPanel("队列", queueFocus) } }
+                    item { TvAction("更多", Modifier.focusRequester(moreFocus)) { openPanel("更多", moreFocus) } }
+                    item { TvAction("退出播放", enabled = !stoppingForExit) { exitPlayback(stop = false) } }
                 }
-                if (!music) {
-                    item { TvAction("画质", Modifier.focusRequester(qualityFocus).focusProperties { up = progressFocus }, glyph = ActionGlyph.FILM) {
-                        openPanel("画质", qualityFocus)
-                    } }
-                    item { TvAction("字幕", Modifier.focusRequester(subtitleFocus)) { openPanel("字幕", subtitleFocus) } }
-                    item { TvAction("音轨", Modifier.focusRequester(audioFocus)) { openPanel("音轨", audioFocus) } }
+                // 4. 条件容错入口（网盘扫码 / 失败重试）
+                if (panConfigSource != null) item {
+                    TvAction("网盘扫码登录", primary = true, glyph = ActionGlyph.QR, categoryChip = true) {
+                        val provider = inferInitialPanProvider("", lineName = currentLine)
+                        panConfigState = PanConfigRequest(
+                            source = panConfigSource,
+                            initialProvider = provider,
+                            autoStartQr = provider != PAN_TAB_PROXY && provider != PAN_TAB_WEB,
+                        ) to ::retryCurrentPlayback
+                    }
                 }
-                item { TvAction("更多", Modifier.focusRequester(moreFocus)) { openPanel("更多", moreFocus) } }
                 if (controller.playerError != null || currentItem == null || live && controller.playbackState == Player.STATE_IDLE) item {
-                    TvAction("重试") { retryCurrentPlayback() }
+                    TvAction("重试", categoryChip = true) { retryCurrentPlayback() }
                 }
-                item { TvAction("退出播放", enabled = !stoppingForExit) { exitPlayback(stop = !music) } }
             }
         }
     }
-    if (panel == "节目单") key(currentMedia?.id) { LiveProgrammePanel(currentMedia, ::closePanel, requestNotifications, inPlayer = true) }
+    panConfigState?.let { (req, onRetry) ->
+        PanConfigCenterDialog(req) { loggedInChanged ->
+            panConfigState = null
+            if (loggedInChanged && !music && !live) {
+                onRetry()
+            }
+        }
+    }
+    if (panel == "节目单") key(currentMedia?.id) {
+        LiveProgrammePanel(
+            media = currentMedia,
+            close = ::closePanel,
+            requestNotifications = requestNotifications,
+            inPlayer = true,
+            onPlayCatchup = { programme, catchupUrl ->
+                val base = currentMedia
+                if (base != null && catchupUrl.isNotBlank()) {
+                    val catchupEp = Episode("${programme.title}（回看）", catchupUrl)
+                    val catchupMedia = base.copy(
+                        domain = "vod",
+                        title = "${base.title} · ${programme.title}",
+                        lines = listOf(PlayLine("EPG回看", listOf(catchupEp))),
+                    )
+                    controller.setMediaItem(playbackItem(catchupMedia, catchupEp, "EPG回看"), 0L)
+                    controller.prepare(); controller.play()
+                    panelParents = emptyList(); panel = ""
+                    topBannerText = "正在回看：${programme.title}（可拖拽进度条）"
+                    topBannerKey++
+                }
+            },
+        )
+    }
     else if (panel == "直播线路" && currentMedia != null && live) key(currentMedia.id, liveSource) { LiveRoutesPanel(currentMedia, liveSource, controller, ::closePanel, inPlayer = true) }
     else if (panel == "解析器") PlaybackParserPanel(parserSource, ::closePanel)
     else if (panel == "频道") LiveChannelPanel(availableChannels, currentLiveIdentity, liveChannelsBusy, liveChannelsMessage,
@@ -703,6 +1221,80 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             lyricTimeBase = preferences.getString("cueTimeBase:$songId", "file") ?: "file"
             closePanel()
         }, online = lyricsOnline)
+    }
+    else if (panel == "片头片尾" && currentMedia != null && !live && !music) {
+        SkipIntroOutroDrawer(
+            title = currentMedia.title,
+            currentPositionMs = position,
+            durationMs = duration,
+            syncStatus = skipWebDavStatus,
+            onSyncWebDav = {
+                skipWebDavStatus = "正在同步至 WebDAV…"
+                uiScope.launch {
+                    val creds = withContext(Dispatchers.IO) { runCatching { WebDavBackupService.settings(context).load() }.getOrNull() }
+                    if (creds == null || creds.address.isBlank()) {
+                        skipWebDavStatus = "尚未配置 WebDAV，请前往「设置 → 存储 → WebDAV 云端备份」"
+                    } else {
+                        skipWebDavStatus = runCatching { WebDavBackupService.uploadSnapshot(context, creds) }
+                            .getOrElse { it.message?.take(70) ?: "WebDAV 备份同步失败" }
+                    }
+                }
+            },
+            onClose = ::closePanel,
+        )
+    }
+    else if (panel == "快速换源" && currentMedia != null && !live && !music) {
+        FastSwitchPanel(
+            currentMedia = currentMedia,
+            currentEpisodeName = currentEpisode.name,
+            currentPositionMs = position,
+            inPlayer = true,
+            onClose = ::closePanel,
+            onSelect = { targetMedia, targetLine, targetEpisode, keepPos ->
+                switchVodEpisode(targetMedia, targetLine, targetEpisode, keepPos)
+                topBannerText = "已无缝换源并保留 ${timeLabel(keepPos)} 续播"
+                topBannerKey++
+            },
+        )
+    }
+    else if (panel == "弹幕" && !live && !music) {
+        DanmakuSettingsDrawer(
+            danmakuEnabled = danmakuEnabled,
+            area = danmakuArea,
+            alphaPercent = danmakuAlpha,
+            fontSizeSp = danmakuFontSize,
+            speedPercent = danmakuSpeedPct,
+            filterSpecial = danmakuFilterSpecial,
+            matchedSummary = danmakuSummary,
+            searching = danmakuSearching,
+            onToggle = { playbackEdit.toggle(PlaybackPreferences.danmakuEnabled) },
+            onArea = { playbackEdit.set(PlaybackPreferences.danmakuArea, it.key) },
+            onAlpha = { playbackEdit.set(PlaybackPreferences.danmakuAlpha, it) },
+            onFontSize = { playbackEdit.set(PlaybackPreferences.danmakuFontSize, it) },
+            onSpeed = { playbackEdit.set(PlaybackPreferences.danmakuSpeedPct, it) },
+            onToggleFilterSpecial = { playbackEdit.toggle(PlaybackPreferences.danmakuFilterSpecial) },
+            onManualSearch = {
+                if (!danmakuEnabled) playbackEdit.set(PlaybackPreferences.danmakuEnabled, true)
+                danmakuLoadedKey = ""
+                danmakuSearchTrigger++
+            },
+            onClose = ::closePanel,
+        )
+    }
+    else if (panel == "在线字幕" && currentMedia != null && !live && !music) {
+        OnlineSubtitleSearchDrawer(
+            mediaTitle = currentMedia.title,
+            episodeName = currentEpisode.name,
+            bindingKey = subtitleFileKey,
+            onBound = { sub ->
+                subtitleFile = sub
+                subtitleStatus = "已在线挂载 · ${sub.cues.size} 条 · 偏移 $subtitleOffset ms"
+                topBannerText = "已自动下载并挂载中文字幕（${sub.cues.size} 条）"
+                topBannerKey++
+                closePanel()
+            },
+            onClose = ::closePanel,
+        )
     }
     else if (panel in listOf("选集", "线路") && currentMedia != null) VodPanel(panel, currentMedia, currentEpisode, currentLine, ::closePanel) { line, episode, preservePosition ->
         checkPlaybackSource({
@@ -757,43 +1349,163 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             panelFocus.requestFocus()
         }
         fun first(enabled: Boolean = true) = if (enabled) Modifier.focusRequester(panelFocus) else Modifier
-        LazyColumn(Modifier.fillMaxSize().then(infoBody).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp), state = listState, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        TvGlassDrawerSurface(Modifier.fillMaxSize()) {
+        LazyColumn(Modifier.fillMaxSize().then(infoBody).padding(22.dp), state = listState, verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item {
                 Column {
-                    Text(panel, fontSize = 25.sp, color = Ink)
-                    if (playbackEdit.status.isNotBlank()) Text(playbackEdit.status, color = Amber)
+                    Text(panel, fontSize = 24.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, color = Ink)
+                    if (playbackEdit.status.isNotBlank()) Text(playbackEdit.status, color = Amber, fontSize = 14.sp)
                 }
             }
             if (panel == "更多") {
-                item { Text(if (music) "音乐与队列" else "画面与声音", color = Muted, fontSize = 17.sp) }
+                item { Text(if (music) "音乐与队列" else "画面与声音", color = Amber, fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
                 if (music) {
-                    item { TvAction("播放模式", first(moreAnchor.isEmpty() || moreAnchor == "播放模式")) { openSubPanel("播放模式") } }
-                    item { TvAction("歌词", first(moreAnchor == "歌词")) { openSubPanel("歌词") } }
-                    item { TvAction("均衡器", first(moreAnchor == "均衡器")) { openSubPanel("均衡器") } }
-                    item { TvAction("封面", first(moreAnchor == "封面")) { openSubPanel("封面") } }
-                    item { TvAction("停止音乐，保留队列") { controller.stop(); panel = ""; onExit() } }
+                    item { TvAction("播放模式", Modifier.fillMaxWidth().then(first(moreAnchor.isEmpty() || moreAnchor == "播放模式")), contentAlignment = Alignment.CenterStart) { openSubPanel("播放模式") } }
+                    item { TvAction("歌词", Modifier.fillMaxWidth().then(first(moreAnchor == "歌词")), contentAlignment = Alignment.CenterStart) { openSubPanel("歌词") } }
+                    item { TvAction("均衡器", Modifier.fillMaxWidth().then(first(moreAnchor == "均衡器")), contentAlignment = Alignment.CenterStart) { openSubPanel("均衡器") } }
+                    item { TvAction("封面", Modifier.fillMaxWidth().then(first(moreAnchor == "封面")), contentAlignment = Alignment.CenterStart) { openSubPanel("封面") } }
+                    item { TvAction("停止音乐，保留队列", Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { controller.stop(); panel = ""; onExit() } }
                 }
-                item { TvAction("倍速 ${controller.playbackParameters.speed}×", first(moreAnchor == "倍速" || !music && moreAnchor.isEmpty())) { openSubPanel("倍速") } }
-                if (!music) item { TvAction("控制设置", first(moreAnchor == "控制设置")) { openSubPanel("控制设置") } }
-                if (!music) item { TvAction("画质", first(moreAnchor == "画质")) { openSubPanel("画质") } }
+                item { TvAction("倍速 ${controller.playbackParameters.speed}×", Modifier.fillMaxWidth().then(first(moreAnchor == "倍速" || !music && moreAnchor.isEmpty())), contentAlignment = Alignment.CenterStart) { openSubPanel("倍速") } }
+                if (!music) item { TvAction("控制设置", Modifier.fillMaxWidth().then(first(moreAnchor == "控制设置")), contentAlignment = Alignment.CenterStart) { openSubPanel("控制设置") } }
+                if (!music) item { TvAction("画质", Modifier.fillMaxWidth().then(first(moreAnchor == "画质")), contentAlignment = Alignment.CenterStart) { openSubPanel("画质") } }
                 if (!music && currentMedia != null) {
-                    item { Text("内容与线路", color = Muted, fontSize = 17.sp) }
-                    if (!live) item { TvAction("选集", first(moreAnchor == "选集")) { openSubPanel("选集") } }
-                    item { TvAction("线路", first(moreAnchor == "线路")) { openSubPanel("线路") } }
-                    if (!live) item { TvAction(if (autoNext) "自动下一集：开" else "自动下一集：关") {
+                    item { Text("内容与线路", color = Amber, fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
+                    if (!live) item { TvAction("选集", Modifier.fillMaxWidth().then(first(moreAnchor == "选集")), contentAlignment = Alignment.CenterStart) { openSubPanel("选集") } }
+                    item { TvAction("线路", Modifier.fillMaxWidth().then(first(moreAnchor == "线路")), contentAlignment = Alignment.CenterStart) { openSubPanel("线路") } }
+                    if (!live) item { TvAction(if (autoNext) "自动下一集：开" else "自动下一集：关", Modifier.fillMaxWidth(), selected = autoNext, contentAlignment = Alignment.CenterStart) {
                         playbackEdit.toggle(PlaybackPreferences.autoNext)
                     } }
                 }
-                item { TvAction(if (resize == AspectRatioFrameLayout.RESIZE_MODE_FIT) "画面比例：适应" else "画面比例：裁切") { resize = if (resize == AspectRatioFrameLayout.RESIZE_MODE_FIT) AspectRatioFrameLayout.RESIZE_MODE_ZOOM else AspectRatioFrameLayout.RESIZE_MODE_FIT } }
-                item { Text("高级工具与诊断", color = Muted, fontSize = 17.sp) }
-                item { TvAction("播放信息", first(moreAnchor == "播放信息")) { openSubPanel("播放信息") } }
+                if (!music) {
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("画面比例（6 档全兼容）", color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PlaybackAspectMode.entries.forEach { mode ->
+                                    val isCurrent = aspectMode == mode
+                                    TvAction(
+                                        if (isCurrent) "✓ ${mode.label}" else mode.label,
+                                        selected = isCurrent,
+                                        showIcon = false,
+                                        categoryChip = true,
+                                    ) { playbackEdit.set(PlaybackPreferences.aspectMode, mode.key) }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("网络加速与缓冲模式", color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            TvAction(
+                                if (multiThreadRange) "多线程分片加速：开（4 线程）" else "多线程分片加速：关",
+                                Modifier.fillMaxWidth(),
+                                selected = multiThreadRange,
+                                contentAlignment = Alignment.CenterStart,
+                            ) { playbackEdit.toggle(PlaybackPreferences.multiThreadRange) }
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                PlaybackBufferPreset.entries.forEach { preset ->
+                                    val isCurrent = bufferPreset == preset
+                                    TvAction(
+                                        if (isCurrent) "✓ ${preset.label}" else preset.label,
+                                        selected = isCurrent,
+                                        showIcon = false,
+                                        categoryChip = true,
+                                    ) { playbackEdit.set(PlaybackPreferences.bufferPreset, preset.key) }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val offsetLabel = if (audioOffsetMs > 0) "+${audioOffsetMs}ms" else "${audioOffsetMs}ms"
+                            Text("音画同步偏移（实时热生效：$offsetLabel）", color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvAction("−50ms", showIcon = false, categoryChip = true) {
+                                    playbackEdit.set(PlaybackPreferences.audioOffsetMs, (audioOffsetMs - 50).coerceIn(-2000, 2000))
+                                }
+                                TvAction(offsetLabel, selected = audioOffsetMs != 0, showIcon = false, categoryChip = true) {
+                                    playbackEdit.set(PlaybackPreferences.audioOffsetMs, 0)
+                                }
+                                TvAction("+50ms", showIcon = false, categoryChip = true) {
+                                    playbackEdit.set(PlaybackPreferences.audioOffsetMs, (audioOffsetMs + 50).coerceIn(-2000, 2000))
+                                }
+                                TvAction("归零", showIcon = false, categoryChip = true) {
+                                    playbackEdit.set(PlaybackPreferences.audioOffsetMs, 0)
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val hdrModeHint = if (activeColorTransform != VideoColorTransform.NONE) {
+                                "HDR／杜比视界色彩（当前：${activeColorTransform.badgeLabel}）"
+                            } else {
+                                "HDR／杜比视界色彩（实时热生效）"
+                            }
+                            Text(hdrModeHint, color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                HdrColorMode.entries.forEach { mode ->
+                                    val isCur = hdrColorMode == mode
+                                    TvAction(
+                                        if (isCur) "✓ ${mode.label}" else mode.label,
+                                        selected = isCur,
+                                        showIcon = false,
+                                        categoryChip = true,
+                                    ) { playbackEdit.set(PlaybackPreferences.hdrColorMode, mode.key) }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("音频解码策略（重播生效）", color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                listOf("AUTO" to "硬解+FFmpeg自动", "FFMPEG_PREFER" to "音频软解优先").forEach { (key, label) ->
+                                    val isCur = audioDecoderMode == key
+                                    TvAction(
+                                        if (isCur) "✓ $label" else label,
+                                        selected = isCur,
+                                        showIcon = false,
+                                        categoryChip = true,
+                                    ) {
+                                        playbackEdit.set(PlaybackPreferences.audioDecoderMode, key)
+                                        topBannerText = "已切为「$label」，切集或重新起播生效"
+                                        topBannerKey++
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text("屏显（控条隐藏后）", color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                TvAction(
+                                    if (showSpeedHudWhenHidden) "网速常驻：开" else "网速常驻：关",
+                                    selected = showSpeedHudWhenHidden,
+                                    showIcon = false,
+                                    categoryChip = true,
+                                ) { playbackEdit.toggle(PlaybackPreferences.showSpeedHudWhenHidden) }
+                                TvAction(
+                                    if (showMiniProgressWhenHidden) "迷你进度条：开" else "迷你进度条：关",
+                                    selected = showMiniProgressWhenHidden,
+                                    showIcon = false,
+                                    categoryChip = true,
+                                ) { playbackEdit.toggle(PlaybackPreferences.showMiniProgressWhenHidden) }
+                            }
+                        }
+                    }
+                }
+                item { Text("高级工具与诊断", color = Amber, fontSize = 15.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.Medium) }
+                item { TvAction("播放信息", Modifier.fillMaxWidth().then(first(moreAnchor == "播放信息")), contentAlignment = Alignment.CenterStart) { openSubPanel("播放信息") } }
                 if (parserSource?.kind in listOf(3, 4)) {
-                    item { TvAction("解析器", first(moreAnchor == "解析器")) { openSubPanel("解析器") } }
+                    item { TvAction("解析器", Modifier.fillMaxWidth().then(first(moreAnchor == "解析器")), contentAlignment = Alignment.CenterStart) { openSubPanel("解析器") } }
                 }
                 if (!music) {
-                    item { TvAction("截图保存") { captureVideoFrame(context, videoSurface) { status = it } } }
-                    item { TvAction("画中画") { enterPictureInPicture(context) { status = it } } }
-                    item { TvAction(if (compatibilityOutput) "兼容显示：开" else "兼容显示：关", selected = compatibilityOutput) {
+                    item { TvAction("截图保存", Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { captureVideoFrame(context, videoSurface) { status = it } } }
+                    item { TvAction("画中画", Modifier.fillMaxWidth(), contentAlignment = Alignment.CenterStart) { enterPictureInPicture(context) { status = it } } }
+                    item { TvAction(if (compatibilityOutput) "兼容显示：开" else "兼容显示：关", Modifier.fillMaxWidth(), selected = compatibilityOutput, contentAlignment = Alignment.CenterStart) {
                         playbackEdit.toggle(PlaybackPreferences.compatibilityOutput)
                     } }
                 }
@@ -819,7 +1531,7 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                 item { Text("字幕轨道 · $textTracks 条${subtitleFile?.let { " · 外挂 ${it.cues.size} 条（偏移 $subtitleOffset ms）" }.orEmpty()}", color = Ink) }
                 item { Text("缓冲 · ${timeLabel(buffered)} / ${timeLabel(total)}${if (total > 0) "（${(buffered * 100 / total).coerceIn(0, 100)}%）" else ""}", color = Ink) }
                 item { Text("丢帧 · ${PlaybackService.playbackStats.droppedFrames.get()} 帧 · 已渲染 ${PlaybackService.playbackStats.renderedFrames.get()} 帧（进程累计）", color = Ink) }
-                item { Text("可跳转 · ${if (controller.isCurrentMediaItemSeekable) "是" else "否"} · 比例 · ${if (resize == AspectRatioFrameLayout.RESIZE_MODE_FIT) "适应" else "裁切"}", color = Ink) }
+                item { Text("可跳转 · ${if (controller.isCurrentMediaItemSeekable) "是" else "否"} · 比例 · ${aspectMode.label} · 缓冲 · ${bufferPreset.label}", color = Ink) }
                 item { Text("地址 · ${redactedPlaybackUrl(currentEpisode.url)}", color = Muted) }
             } else if (panel == "封面") {
                 item { TvAction("选择本地封面", first(moreAnchor != "在线封面候选")) { if (songId.isNotBlank()) pickArtwork(songId); closePanel() } }
@@ -868,27 +1580,65 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                     val range = state.getIntArray("range") ?: intArrayOf(0, 0)
                     val presets = state.getStringArray("presets") ?: emptyArray()
                     val selectedPreset = state.getInt("preset", -1)
-                    item { TvAction(if (enabled) "均衡器：开" else "均衡器：关") {
+                    item { TvAction(if (enabled) "均衡器：开" else "均衡器：关", selected = enabled) {
                         editEqualizer { putBoolean("enabled", !enabled) }
                     } }
-                    presets.forEachIndexed { index, name -> item { TvAction("预设 · ${name.ifBlank { "预设 ${index + 1}" }}${if (selectedPreset == index) " · 当前" else ""}") {
-                        editEqualizer { putInt("preset", index) }
-                    } } }
-                    item { TvAction("自定义当前频段${if (selectedPreset < 0) " · 当前" else ""}") { editEqualizer { putInt("preset", -1) } } }
-                    if (selectedPreset >= 0) item { Text("预设将在应用时生效；自定义从已读取的频段开始。", color = Muted) }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Text("预设风格", color = Muted, fontSize = 14.sp)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                presets.forEachIndexed { index, name ->
+                                    TvAction(
+                                        name.ifBlank { "预设 ${index + 1}" },
+                                        selected = selectedPreset == index,
+                                        showIcon = false,
+                                        categoryChip = true,
+                                    ) { editEqualizer { putInt("preset", index) } }
+                                }
+                                TvAction(
+                                    "自定义",
+                                    selected = selectedPreset < 0,
+                                    showIcon = false,
+                                    categoryChip = true,
+                                ) { editEqualizer { putInt("preset", -1) } }
+                            }
+                        }
+                    }
+                    if (selectedPreset >= 0) item { Text("预设将在应用时生效；切换「自定义」可手动精细微调各频段增益。", color = Muted, fontSize = 14.sp) }
                     if (selectedPreset < 0) frequencies.indices.forEach { band -> item {
                         val hz = frequencies[band] / 1000
                         val frequency = if (hz >= 1000) "${hz / 1000f} kHz" else "$hz Hz"
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            Text("$frequency · ${levels.getOrElse(band) { 0 } / 100f} dB", color = Ink)
-                            FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                for ((label, delta) in listOf("降低" to -100, "提高" to 100)) TvAction(label) {
-                                    editEqualizer { putIntArray("levels", levels.copyOf().apply { this[band] = (this[band] + delta).coerceIn(range[0], range[1]) }) }
+                        val levelMb = levels.getOrElse(band) { 0 }
+                        val fraction = equalizerGainFraction(levelMb, range.getOrElse(0) { -1500 }, range.getOrElse(1) { 1500 })
+                        Column(
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(12.dp)).background(Surface)
+                                .border(1.dp, SubtleOutline, RoundedCornerShape(12.dp)).padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp),
+                        ) {
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                                Text(frequency, color = Ink, fontSize = 16.sp, fontWeight = FontWeight.SemiBold)
+                                Text(formatEqualizerGainDb(levelMb), color = if (levelMb == 0) Muted else Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            }
+                            // 零点居中双向可视化增益条
+                            Row(Modifier.fillMaxWidth().height(8.dp).clip(RoundedCornerShape(4.dp)).background(ControlOutline.copy(alpha = 0.45f)), verticalAlignment = Alignment.CenterVertically) {
+                                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterEnd) {
+                                    if (fraction < 0f) Box(Modifier.fillMaxWidth(-fraction).fillMaxHeight().background(InfoText))
+                                }
+                                Box(Modifier.width(2.dp).fillMaxHeight().background(Ink.copy(alpha = 0.7f)))
+                                Box(Modifier.weight(1f).fillMaxHeight(), contentAlignment = Alignment.CenterStart) {
+                                    if (fraction > 0f) Box(Modifier.fillMaxWidth(fraction).fillMaxHeight().background(Amber))
+                                }
+                            }
+                            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                for ((label, delta) in listOf("-1 dB" to -100, "+1 dB" to 100)) {
+                                    TvAction(label, Modifier.weight(1f), showIcon = false, categoryChip = true) {
+                                        editEqualizer { putIntArray("levels", levels.copyOf().apply { this[band] = (this[band] + delta).coerceIn(range[0], range[1]) }) }
+                                    }
                                 }
                             }
                         }
                     } }
-                    item { TvAction(if (equalizerBusy) "正在应用…" else "应用均衡器设置") {
+                    item { TvAction(if (equalizerBusy) "正在应用…" else "应用均衡器设置", primary = true) {
                         if (!equalizerBusy) equalizer(MUSIC_EQUALIZER_SET, android.os.Bundle(state).apply { putString("operation", "apply") })
                     } }
                     item { Text("设备范围 ${range.getOrElse(0) { 0 } / 100f} 至 ${range.getOrElse(1) { 0 } / 100f} dB；频段和范围来自当前音频会话。", color = Muted) }
@@ -916,7 +1666,37 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                     closePanel()
                 } }
                 if (panel == "字幕") {
-                    item { TvAction("选择外挂字幕文件（SRT／ASS／SSA）", first(), enabled = subtitleFileKey.isNotEmpty()) { pickSubtitle(subtitleFileKey); closePanel() } }
+                    if (!live && !music) {
+                        item {
+                            TvAction(
+                                "在线搜索字幕（自动下载绑定）",
+                                first(),
+                                primary = true,
+                                enabled = subtitleFileKey.isNotEmpty(),
+                            ) { openSubPanel("在线字幕") }
+                        }
+                    }
+                    item {
+                        TvAction(
+                            "选择外挂字幕文件（SRT／ASS／SSA）",
+                            first(live || music),
+                            enabled = subtitleFileKey.isNotEmpty(),
+                        ) { pickSubtitle(subtitleFileKey); closePanel() }
+                    }
+                    item { Text("外挂字幕外观预设", color = Ink) }
+                    item {
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            SubtitleStylePreset.entries.forEach { preset ->
+                                val isCur = subtitleStylePreset == preset
+                                TvAction(
+                                    if (isCur) "✓ ${preset.label}" else preset.label,
+                                    selected = isCur,
+                                    showIcon = false,
+                                    categoryChip = true,
+                                ) { playbackEdit.set(PlaybackPreferences.subtitleStylePreset, preset.key) }
+                            }
+                        }
+                    }
                     item { Text("外挂字幕字号", color = Ink) }
                     item { LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) { itemsIndexed(listOf(20, 24, 27, 32)) { _, value ->
                         TvAction("$value", selected = subtitleSize == value) { playbackEdit.set(PlaybackPreferences.subtitleSize, value) }
@@ -954,7 +1734,8 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                     }
                 } }
             }
-            item { TvAction("返回", first(panel == "音轨" && firstAudio == null).then(if (panel == "播放信息") Modifier.focusRequester(infoReturn).focusProperties { up = panelFocus } else Modifier)) { closePanel() } }
+            item { TvAction("返回", Modifier.fillMaxWidth().then(first(panel == "音轨" && firstAudio == null)).then(if (panel == "播放信息") Modifier.focusRequester(infoReturn).focusProperties { up = panelFocus } else Modifier)) { closePanel() } }
+        }
         }
     } }
 }

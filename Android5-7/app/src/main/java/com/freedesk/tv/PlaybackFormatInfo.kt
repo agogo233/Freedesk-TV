@@ -28,11 +28,19 @@ private fun channelsLabel(value: Int) = if (value > 0) "$value 声道" else "声
 private fun codecLabel(format: Format) = format.codecs?.takeIf(String::isNotBlank)
     ?: format.sampleMimeType?.takeIf(String::isNotBlank) ?: "格式未知"
 
-internal fun currentVideoBadge(width: Int, height: Int, format: Format?): String {
+internal fun currentVideoBadge(
+    width: Int,
+    height: Int,
+    format: Format?,
+    activeTransform: VideoColorTransform = VideoColorTransform.NONE,
+): String {
     if (width <= 0 || height <= 0) return ""
-    val range = when (format?.colorInfo?.colorTransfer) {
-        C.COLOR_TRANSFER_ST2084 -> " · HDR"
-        C.COLOR_TRANSFER_HLG -> " · HLG"
+    val dvProfile = parseDolbyVisionProfile(format?.sampleMimeType, format?.codecs)
+    val range = when {
+        activeTransform != VideoColorTransform.NONE -> " · ${activeTransform.badgeLabel}"
+        dvProfile != null -> " · 杜比视界"
+        format?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> " · HDR10"
+        format?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> " · HLG"
         else -> ""
     }
     return "${width}×${height}$range"
@@ -50,4 +58,47 @@ internal fun measuredAudioInfo(snapshot: Bundle?, mediaId: String): List<String>
     val decoder = "解码器 · ${valid?.getString("audioDecoder")?.takeIf(String::isNotBlank) ?: "未报告"}"
     val output = if (valid?.getBoolean("audioOutputKnown") == true) "最近初始化的播放器输出配置 · ${rateLabel(valid.getInt("audioOutputSampleRate", -1))} · ${channelsLabel(valid.getInt("audioOutputChannels", -1))} · ${pcmLabel(valid.getInt("audioOutputEncoding", -1))} · 卸载配置：${if (valid.getBoolean("audioOutputOffload")) "开" else "关"} · 隧道配置：${if (valid.getBoolean("audioOutputTunneling")) "开" else "关"}" else "播放器输出配置 · 当前尚无已初始化的AudioTrack记录"
     return listOf(input, decoder, output, "以上分别是媒体输入和播放器AudioTrack配置；设备最终输出采样率与是否重采样尚未测量，不能据此判断无损直出。")
+}
+
+/** 识别高规格音轨简称（供非阻塞音轨回退提示使用，纯函数可单测）。 */
+internal fun highSpecAudioCodecName(mimeOrCodec: String?): String? {
+    val lower = mimeOrCodec?.lowercase()?.trim().orEmpty()
+    if (lower.isEmpty()) return null
+    return when {
+        "true-hd" in lower || "truehd" in lower || "mlp" in lower -> "TrueHD"
+        "dts-hd" in lower || "dtshd" in lower || "vnd.dts.hd" in lower -> "DTS-HD"
+        "dts" in lower -> "DTS"
+        "eac3" in lower || "ec-3" in lower -> "E-AC3"
+        "ac3" in lower || "ac-3" in lower -> "AC3"
+        else -> null
+    }
+}
+
+/** 评估高规格音轨被设备过滤后的非阻塞提示文案（纯函数可单测）。 */
+internal fun evaluateHighSpecAudioFallback(unsupportedHighSpecCodecs: List<String>, hasSupportedAudio: Boolean): String {
+    val distinct = unsupportedHighSpecCodecs.distinct()
+    if (distinct.isEmpty()) return ""
+    val label = distinct.take(2).joinToString("/")
+    return if (hasSupportedAudio) "已跳过设备不支持的 $label 音轨，自动切换可用音轨"
+    else "设备不支持当前 $label 音轨解码，已保持画面播放"
+}
+
+/** 从 Media3 Tracks 实时检测是否有高规格音轨不被支持并生成非阻塞提示。 */
+internal fun detectHighSpecAudioNotice(tracks: Tracks): String {
+    val audioGroups = tracks.groups.filter { it.type == C.TRACK_TYPE_AUDIO }
+    if (audioGroups.isEmpty()) return ""
+    val unsupported = mutableListOf<String>()
+    var hasSupported = false
+    for (group in audioGroups) {
+        for (i in 0 until group.length) {
+            if (group.isTrackSupported(i)) {
+                hasSupported = true
+            } else {
+                val format = group.getTrackFormat(i)
+                val codec = highSpecAudioCodecName(format.sampleMimeType) ?: highSpecAudioCodecName(format.codecs)
+                if (codec != null) unsupported += codec
+            }
+        }
+    }
+    return evaluateHighSpecAudioFallback(unsupported, hasSupported)
 }

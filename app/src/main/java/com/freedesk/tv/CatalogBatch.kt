@@ -16,7 +16,15 @@ internal object CatalogBatch {
     fun initialTarget(columns: Int) = columns.coerceIn(1, 20) * INITIAL_ROWS
     fun merge(previous: List<Media>, incoming: List<Media>): List<Media> =
         Items(previous).append(incoming)
-    data class Progress(val items: List<Media>, val nextPage: Int, val pageCount: Int, val hasMore: Boolean, val repeated: Boolean = false)
+    data class Progress(
+        val items: List<Media>,
+        val nextPage: Int,
+        val pageCount: Int,
+        val hasMore: Boolean,
+        val repeated: Boolean = false,
+        val pageCountKnown: Boolean = true,
+        val loadedPages: Int = (nextPage - 1).coerceAtLeast(1),
+    )
 
     internal class Items(initial: List<Media>) {
         private val seen = HashSet<String>()
@@ -44,9 +52,54 @@ internal object CatalogBatch {
                 pending.append(result.media)
             }
             coroutineContext.ensureActive()
-            duplicates = if (merged.size == progress.items.size) duplicates + 1 else 0
-            progress = Progress(merged, requested + 1, result.pageCount,
-                result.media.isNotEmpty() && requested < result.pageCount && duplicates < 2, duplicates >= 2)
+            val added = merged.size - progress.items.size
+            duplicates = if (added == 0) duplicates + 1 else 0
+            val effectiveLoadedPages = if (added > 0) requested else progress.loadedPages
+
+            // 检测每翻一页跟着 +1 的假总页数（如 1/2 -> 2/3 -> 3/4），自动降级为未知总页数。
+            val slidingProbe = progress.pageCountKnown &&
+                progress.pageCount == requested &&
+                result.pageCountKnown &&
+                result.pageCount == requested + 1
+            val resolvedKnown: Boolean
+            val resolvedPageCount: Int
+            when {
+                slidingProbe -> {
+                    resolvedKnown = false
+                    resolvedPageCount = effectiveLoadedPages.coerceAtLeast(1)
+                }
+                result.pageCountKnown && result.pageCount >= requested -> {
+                    if (!progress.pageCountKnown && result.pageCount == requested + 1) {
+                        resolvedKnown = false
+                        resolvedPageCount = effectiveLoadedPages.coerceAtLeast(1)
+                    } else {
+                        resolvedKnown = true
+                        resolvedPageCount = result.pageCount
+                    }
+                }
+                progress.pageCountKnown && progress.pageCount >= requested -> {
+                    resolvedKnown = true
+                    resolvedPageCount = progress.pageCount
+                }
+                else -> {
+                    resolvedKnown = false
+                    resolvedPageCount = effectiveLoadedPages.coerceAtLeast(1)
+                }
+            }
+
+            val reachedDeclaredEnd = resolvedKnown && requested >= resolvedPageCount
+            val hasMore = result.media.isNotEmpty() && !reachedDeclaredEnd && duplicates < 2
+            val finalPageCount = if (hasMore) resolvedPageCount else effectiveLoadedPages.coerceAtLeast(1)
+            val finalKnown = if (hasMore) resolvedKnown else true
+            progress = Progress(
+                items = merged,
+                nextPage = requested + 1,
+                pageCount = finalPageCount,
+                hasMore = hasMore,
+                repeated = duplicates >= 2,
+                pageCountKnown = finalKnown,
+                loadedPages = effectiveLoadedPages,
+            )
             publish(progress)
         }
         return progress

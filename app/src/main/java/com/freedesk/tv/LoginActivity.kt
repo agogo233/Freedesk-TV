@@ -20,6 +20,8 @@ import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBars
 import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -106,18 +108,59 @@ class LoginActivity : ComponentActivity() {
         var webview by remember { mutableStateOf<WebView?>(null) }
         var error by remember { mutableStateOf("") }
         val addressFocus = remember { FocusRequester() }
-        BoxWithConstraints(Modifier.fillMaxSize().background(Back).windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).tvControlPadding(LocalTvDisplay.current)) {
+        TvThemeBackdrop(Modifier.fillMaxSize()) {
+        BoxWithConstraints(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).tvControlPadding(LocalTvDisplay.current)) {
             val shortWindow = maxHeight < 360.dp * LocalTvDisplay.current.effectiveFontScale.coerceAtLeast(1f)
             val pageHeight = maxHeight
             Column(Modifier.fillMaxSize().then(if (shortWindow) Modifier.verticalScroll(rememberScrollState()) else Modifier),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 val domain = runCatching { java.net.URI(address).host.orEmpty() }.getOrDefault("")
-                Text("网页登录 · $domain", fontSize = 24.sp, color = Ink, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                Text("完成网页登录后，选择「完成并保存登录态」。登录信息加密保存在本机，仅供此来源使用。", fontSize = 16.sp, color = Muted)
-                InputField(input, { input = it }, "输入 HTTP 或 HTTPS 登录网页地址",
-                    Modifier.fillMaxWidth().focusRequester(addressFocus), keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri)
+                // 规范 48dp+ 紧凑宿主拟态玻璃工具栏：返回 / 域名安全锁 / 刷新 / 完成并保存
+                TvSurfaceCard(focused = false, modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+                    FlowRow(
+                        Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    ) {
+                        TvAction("返回", enabled = !saving, glyph = ActionGlyph.BACK, categoryChip = true) { close(null) }
+                        ActionIcon(ActionGlyph.LOCK, Amber, Modifier.size(18.dp))
+                        Text(
+                            if (domain.isNotBlank()) "受控登录 · $domain" else "受控网页登录",
+                            color = Ink,
+                            fontSize = 18.sp,
+                            fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false),
+                        )
+                        TvAction("刷新", enabled = ready && !saving, glyph = ActionGlyph.REFRESH, categoryChip = true) { webview?.reload() }
+                        TvAction("完成并保存登录态", enabled = ready && !saving, primary = true, glyph = ActionGlyph.SAVE, categoryChip = true) {
+                            val url = webview?.url.orEmpty()
+                            if (runCatching { WebSessions.origin(url) }.isFailure) error = "请先打开登录网页"
+                            else {
+                                val cookie = CookieManager.getInstance().getCookie(url).orEmpty()
+                                if (cookie.isBlank()) error = "当前网页没有可保存的 Cookie，请先完成登录"
+                                else close(url to cookie)
+                            }
+                        }
+                    }
+                }
+                androidx.compose.foundation.layout.Row(
+                    Modifier.fillMaxWidth(),
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    InputField(input, { input = it }, "输入 HTTP 或 HTTPS 登录网页地址",
+                        Modifier.weight(1f).focusRequester(addressFocus), keyboardType = androidx.compose.ui.text.input.KeyboardType.Uri)
+                    TvAction("打开地址", enabled = ready && !saving) {
+                        val url = input.trim()
+                        if (runCatching { WebSessions.origin(url) }.isSuccess) { error = ""; webview?.loadUrl(url) }
+                        else error = "请输入有效的 HTTP 或 HTTPS 登录地址"
+                    }
+                }
                 LaunchedEffect(Unit) { addressFocus.requestFocus() }
-                if (notice.isNotBlank() || error.isNotBlank()) Text(notice.ifBlank { error }, color = ErrorText, fontSize = 16.sp)
+                if (notice.isNotBlank() || error.isNotBlank()) StatusPanel(notice.ifBlank { error }, failed = true)
                 val browserArea = Modifier.fillMaxWidth().then(if (shortWindow) Modifier.height((pageHeight * .55f).coerceAtLeast(120.dp)) else Modifier.weight(1f))
                 if (ready) AndroidView(factory = { context ->
                     WebView(context).apply {
@@ -132,26 +175,9 @@ class LoginActivity : ComponentActivity() {
                         if (target.isNotBlank()) loadUrl(target)
                     }.also { webview = it; onBrowser(it) }
                 }, onRelease = { view -> runCatching { view.stopLoading(); view.destroy() }; webview = null; onBrowser(null) }, modifier = browserArea)
-                else Text("正在准备独立登录会话…", modifier = browserArea, color = Muted, fontSize = 16.sp)
-                FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    TvAction("打开地址", enabled = ready && !saving, onClick = {
-                        val url = input.trim()
-                        if (runCatching { WebSessions.origin(url) }.isSuccess) { error = ""; webview?.loadUrl(url) }
-                        else error = "请输入有效的 HTTP 或 HTTPS 登录地址"
-                    })
-                    TvAction("完成并保存登录态", enabled = ready && !saving, onClick = {
-                        val url = webview?.url.orEmpty()
-                        if (runCatching { WebSessions.origin(url) }.isFailure) error = "请先打开登录网页"
-                        else {
-                            val cookie = CookieManager.getInstance().getCookie(url).orEmpty()
-                            if (cookie.isBlank()) error = "当前网页没有可保存的 Cookie，请先完成登录"
-                            else close(url to cookie)
-                        }
-                    })
-                    TvAction("放弃", enabled = !saving, onClick = { close(null) })
-                }
-                Text("当前页面：$address", fontSize = 14.sp, color = Muted, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                else StatusPanel("正在准备独立登录会话…")
             }
+        }
         }
     }
 }

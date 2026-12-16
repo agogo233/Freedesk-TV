@@ -58,13 +58,16 @@ class PlaybackService : MediaSessionService() {
     private val cachedSources = android.util.LruCache<String, Source>(64)
     private data class PrefetchedResolve(val result: ResolvedPlayback, val digest: String, val at: Long)
     private val prefetchedPlayback = android.util.LruCache<String, PrefetchedResolve>(16)
+    // 近期已成功解析的点播结果（3 分钟有效），避免退出或切回同一集时反复重走 4K 网盘 playerContent 解析。
+    private val recentResolvedPlayback = android.util.LruCache<String, PrefetchedResolve>(32)
     private val inFlightPrefetch = java.util.concurrent.ConcurrentHashMap<String, CompletableDeferred<ResolvedPlayback?>>()
     private val vodAutoReconnectAttempts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val vodFailedPlaybackLines = java.util.concurrent.ConcurrentHashMap<String, MutableSet<String>>()
+    private val qualityCandidateIndices = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val leaseFailureCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private var vodRecoveryJob: Job? = null
     private val loadTiming = PlaybackLoadTiming()
-    private data class LeaseOwner(val source: Source, val created: Long, @Volatile var used: Boolean = false)
+    private data class LeaseOwner(val source: Source, val created: Long, @Volatile var used: Boolean = false, @Volatile var retiredAt: Long = 0L)
     private val runtimeLeases = java.util.concurrent.ConcurrentHashMap<String, LeaseOwner>()
     private var pendingNext = ""
     private var nextJob: Job? = null
@@ -171,7 +174,7 @@ class PlaybackService : MediaSessionService() {
         while (true) { val change = pendingMediaChange ?: break; change.applied.await() }
     }
 
-    private suspend fun resolveItem(item: MediaItem, prefetchedMedia: Media? = null): MediaItem = withContext(Dispatchers.IO) {
+    private suspend fun resolveItem(item: MediaItem, prefetchedMedia: Media? = null, forceFreshResolve: Boolean = false): MediaItem = withContext(Dispatchers.IO) {
         val startedAt = android.os.SystemClock.elapsedRealtime()
         if (prefetchedMedia == null) {
             loadTiming.start(item.mediaId)
@@ -185,9 +188,17 @@ class PlaybackService : MediaSessionService() {
         if (media.domain == "live" && source.kind == -1) {
             require(source.enabled) { "直播来源已停用，请重新选择" }
             val revision = store.activeRevision(source.origin)
-            return@withContext if (extras.getBoolean("liveAutoSelect")) withContext(Dispatchers.Main.immediate) {
+            val bound = if (extras.getBoolean("liveAutoSelect")) withContext(Dispatchers.Main.immediate) {
                 liveRouting?.initial(item, media, source, revision) ?: LiveRouting.bind(item, source.configDigest, revision)
             } else LiveRouting.bind(item, source.configDigest, revision)
+            val targetUrl = bound.localConfiguration?.uri?.toString().orEmpty()
+            if (targetUrl.isNotBlank()) {
+                val baseHeaders = SourceHttpRedirects.playbackHeaders(source, targetUrl)
+                val entryHeaders = LiveCatchupAndProtocol.entryHeadersFor(targetUrl)
+                preparedSourceHeaders.put(bound.mediaId, baseHeaders + entryHeaders)
+                HostHttp.prefetchDns(targetUrl)
+            }
+            return@withContext bound
         }
         if (source.kind !in setOf(3, 4)) {
             val targetUrl = item.localConfiguration?.uri?.toString().orEmpty()
@@ -201,12 +212,23 @@ class PlaybackService : MediaSessionService() {
         var effectiveLine = lineName
         var fallbackNotice = ""
         val prefetchKey = stableId(source.id, source.configDigest, lineName, episode.url)
-        val cachedPrefetch = prefetchedPlayback.remove(prefetchKey)?.takeIf {
-            it.digest == source.configDigest && android.os.SystemClock.elapsedRealtime() - it.at in 0..60_000L
-        } ?: inFlightPrefetch[prefetchKey]?.let { inflight ->
-            runCatching { withTimeoutOrNull(8_000) { inflight.await() } }.getOrNull()?.let {
-                prefetchedPlayback.remove(prefetchKey)
-                PrefetchedResolve(it, source.configDigest, android.os.SystemClock.elapsedRealtime())
+        if (forceFreshResolve) {
+            prefetchedPlayback.remove(prefetchKey)
+            recentResolvedPlayback.remove(prefetchKey)
+        }
+        val nowMs = android.os.SystemClock.elapsedRealtime()
+        val cachedPrefetch = if (forceFreshResolve) null else {
+            prefetchedPlayback.remove(prefetchKey)?.takeIf {
+                it.digest == source.configDigest && nowMs - it.at in 0..60_000L
+            } ?: recentResolvedPlayback.get(prefetchKey)?.takeIf { entry ->
+                entry.digest == source.configDigest &&
+                    nowMs - entry.at in 0..180_000L &&
+                    (entry.result.lease.isBlank() || runtimeLeases.containsKey(entry.result.lease))
+            } ?: inFlightPrefetch[prefetchKey]?.let { inflight ->
+                runCatching { withTimeoutOrNull(8_000) { inflight.await() } }.getOrNull()?.let {
+                    prefetchedPlayback.remove(prefetchKey)
+                    PrefetchedResolve(it, source.configDigest, android.os.SystemClock.elapsedRealtime())
+                }
             }
         }
         loadTiming.start(item.mediaId, true)
@@ -255,15 +277,23 @@ class PlaybackService : MediaSessionService() {
         val parsedUri = runCatching { java.net.URI(result.url) }.getOrNull()
         android.util.Log.i("FreedeskPlayback", "resolve ok src=${source.name.take(20)} line=$effectiveLine ms=${resolvedAt - startedAt} prefetched=${cachedPrefetch != null} scheme=${parsedUri?.scheme.orEmpty()} host=${parsedUri?.host.orEmpty()} port=${parsedUri?.port ?: -1} lease=${result.lease.isNotBlank()} hdrs=${result.headers.keys.joinToString(",")}")
         resolvedPlayback.put(item.mediaId, result)
+        qualityCandidateIndices.remove(item.mediaId)
         if (result.url.isNotBlank()) resolvedPlaybackByUrl.put(result.url, result)
+        val effectiveCacheKey = stableId(source.id, source.configDigest, effectiveLine, effectiveEpisode.url)
+        recentResolvedPlayback.put(effectiveCacheKey, PrefetchedResolve(result, source.configDigest, resolvedAt))
         preparedSourceHeaders.put(item.mediaId, SourceHttpRedirects.playbackHeaders(source, result.url))
         HostHttp.prefetchDns(result.url)
-        if (result.lease.isNotBlank()) runtimeLeases[result.lease] = LeaseOwner(source, android.os.SystemClock.elapsedRealtime())
+        if (result.lease.isNotBlank()) {
+            runtimeLeases.compute(result.lease) { _, prev ->
+                if (prev != null) prev.apply { retiredAt = 0L } else LeaseOwner(source, resolvedAt)
+            }
+        }
         item.buildUpon().setUri(result.url).setMimeType(result.mime.takeIf { it.isNotBlank() })
             .setMediaMetadata(item.mediaMetadata.buildUpon().setExtras(Bundle(extras).apply {
                 putString("episodeUrl", effectiveEpisode.url)
                 putString("episode", effectiveEpisode.name)
                 putString("line", effectiveLine)
+                if (result.danmakuUrl.isNotBlank()) putString("danmakuUrl", result.danmakuUrl)
                 if (fallbackNotice.isNotBlank()) putString("nextNotice", fallbackNotice)
             }).build()).build()
     }
@@ -277,19 +307,54 @@ class PlaybackService : MediaSessionService() {
             override fun createMediaSource(mediaItem: MediaItem): androidx.media3.exoplayer.source.MediaSource {
                 val media = mediaItem.mediaMetadata.extras?.getString("media")?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
                 val musicPath = media?.locationPath?.takeIf(String::isNotBlank) ?: media?.remoteId?.takeIf { media.sourceId !in setOf("nas", "webdav") }
-                val targetUrl = mediaItem.localConfiguration?.uri?.toString().orEmpty()
+                val rawTargetUrl = mediaItem.localConfiguration?.uri?.toString().orEmpty()
+                val prefs = PlaybackPreferences(this@PlaybackService)
+                val targetUrl = if (LiveCatchupAndProtocol.isMulticastUrl(rawTargetUrl)) {
+                    LiveCatchupAndProtocol.rewriteMulticastWithUdpxy(rawTargetUrl, prefs[PlaybackPreferences.udpxyUrl])
+                } else rawTargetUrl
+                val rewrittenItem = if (targetUrl != rawTargetUrl && targetUrl.isNotBlank()) {
+                    mediaItem.buildUpon().setUri(targetUrl).build()
+                } else mediaItem
+                val isLiveDomain = media?.domain == "live"
                 val sourceHeaders = preparedSourceHeaders.get(mediaItem.mediaId)
                     ?: SourceHttpRedirects.playbackHeaders(media?.takeIf { it.sourceId != "local" }?.let { cachedSources.get(it.sourceId) }, targetUrl)
+                val entryHeaders = LiveCatchupAndProtocol.entryHeadersFor(targetUrl)
                 val resolvedEntry = resolvedPlayback.get(mediaItem.mediaId) ?: resolvedPlaybackByUrl.get(targetUrl)
                 val headers = sourceHeaders.entries.associate { it.key.lowercase() to it.value } +
+                    entryHeaders.entries.associate { it.key.lowercase() to it.value } +
                     resolvedEntry?.headers.orEmpty().entries.associate { it.key.lowercase() to it.value }
-                val http = HostHttp.playbackFactory(targetUrl, headers)
+                if (LiveCatchupAndProtocol.isRtspUrl(targetUrl)) {
+                    val rtspFactory = androidx.media3.exoplayer.rtsp.RtspMediaSource.Factory()
+                        .setForceUseRtpTcp(true)
+                        .setTimeoutMs(5_000L)
+                    headers["user-agent"]?.takeIf { it.isNotBlank() }?.let { rtspFactory.setUserAgent(it) }
+                    return rtspFactory.createMediaSource(rewrittenItem)
+                }
+                val http = if (isLiveDomain) {
+                    HostHttp.livePlaybackFactory(headers)
+                } else {
+                    HostHttp.playbackFactory(targetUrl, headers)
+                }
                 val episodeName = mediaItem.mediaMetadata.extras?.getString("episode").orEmpty()
                 val episodeUrl = mediaItem.mediaMetadata.extras?.getString("episodeUrl").orEmpty()
                 val isoTarget = IsoBlurayHint.looksLikeIso(episodeName, episodeUrl, targetUrl, media?.title.orEmpty())
+                val useMultiThreadRange = !isoTarget && !isLiveDomain && media?.domain != "music" &&
+                    prefs[PlaybackPreferences.multiThreadRange] && SegmentedRangeDataSource.isEligibleUrl(targetUrl)
+                SegmentedRangeTelemetry.reset()
+                M3u8AdFilterTelemetry.resetForMedia()
+                val effectiveHttpFactory: DataSource.Factory = when {
+                    LiveCatchupAndProtocol.isRtmpUrl(targetUrl) -> androidx.media3.datasource.rtmp.RtmpDataSource.Factory()
+                    useMultiThreadRange -> SegmentedRangeDataSource.Factory(
+                        client = HostHttp.playbackClient(targetUrl),
+                        defaultHeaders = HostHttp.canonicalMediaHeaders(headers),
+                        fallbackFactory = http,
+                        threadCount = 4,
+                    )
+                    else -> http
+                }
                 val rawUpstreamFactory: () -> DataSource = {
                     RoutingDataSource(
-                        DefaultDataSource.Factory(this@PlaybackService, http).createDataSource(),
+                        DefaultDataSource.Factory(this@PlaybackService, effectiveHttpFactory).createDataSource(),
                         SmbDataSource(this@PlaybackService, media?.sourceId ?: "nas", musicPath),
                         WebDavDataSource(this@PlaybackService, media?.sourceId ?: "webdav", musicPath),
                     )
@@ -303,27 +368,151 @@ class PlaybackService : MediaSessionService() {
                         )
                     } else rawUpstreamFactory()
                 }
-                val extractorsFactory = androidx.media3.extractor.DefaultExtractorsFactory().apply {
-                    if (isoTarget) setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
+                val m2tsTarget = BlurayTsAudioUtil.looksLikeM2ts(episodeName, episodeUrl, targetUrl, media?.title.orEmpty())
+                val tsFlags = androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
+                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
+                    androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                val extractorsFactory = if (isoTarget || m2tsTarget) {
+                    buildBlurayExtractorsFactory()
+                } else {
+                    androidx.media3.extractor.DefaultExtractorsFactory().apply {
+                        setTsExtractorFlags(tsFlags)
+                        setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
+                    }
+                }
+                val effectiveItem = when {
+                    isoTarget -> rewrittenItem.buildUpon().setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP2T).build()
+                    isLiveDomain -> rewrittenItem.buildUpon()
+                        .setLiveConfiguration(
+                            MediaItem.LiveConfiguration.Builder()
+                                .setMinPlaybackSpeed(0.97f)
+                                .setMaxPlaybackSpeed(1.05f)
+                                .build()
+                        ).build()
+                    else -> rewrittenItem
+                }
+                if (isLiveDomain && (targetUrl.substringBefore('?').endsWith(".m3u8", true) ||
+                        effectiveItem.localConfiguration?.mimeType == androidx.media3.common.MimeTypes.APPLICATION_M3U8)
+                ) {
+                    return androidx.media3.exoplayer.hls.HlsMediaSource.Factory(dataSourceFactory)
+                        .setExtractorFactory(androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory(tsFlags, true))
+                        .setAllowChunklessPreparation(true)
+                        .setLoadErrorHandlingPolicy(loadErrorPolicy(true))
+                        .createMediaSource(effectiveItem)
                 }
                 val factory = DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
-                    .setLoadErrorHandlingPolicy(loadErrorPolicy(media?.domain == "live"))
-                // 蓝光 ISO 经 IsoBlurayDataSource 透明解包为标准 MPEG-TS 流时清除潜在的无效 MIME 干扰。
-                val effectiveItem = if (isoTarget) {
-                    mediaItem.buildUpon().setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP2T).build()
-                } else mediaItem
+                    .setLoadErrorHandlingPolicy(loadErrorPolicy(isLiveDomain))
                 return factory.createMediaSource(effectiveItem)
             }
         }
         val selector = androidx.media3.exoplayer.trackselection.DefaultTrackSelector(this)
         selector.parameters = selector.buildUponParameters().setExceedRendererCapabilitiesIfNecessary(false).build()
-        // 面向电视盒子极速起播缓冲策略：首帧 600ms 快开，弱网复播抬高至 2500ms 减少反复抖动，并设 64 MiB 样本上限防 4K 原盘撑爆低内存盒子。
+        // 按用户所选缓冲档位构建缓冲策略，同时压低首帧起播阈值（400~450ms 秒出帧），让直播换台与 4K 点播均更快出画。
+        val bufferPreset = PlaybackPreferences(this)[PlaybackPreferences.bufferPreset]
+        val (minBufMs, maxBufMs, playBufMs, rebufMs, targetBytes) = when (bufferPreset) {
+            "FAST" -> listOf(8_000, 18_000, 350, 900, 32 * 1024 * 1024)
+            "LARGE" -> listOf(25_000, 60_000, 1_500, 3_000, 128 * 1024 * 1024)
+            else -> listOf(15_000, 30_000, 450, 1_200, 64 * 1024 * 1024)
+        }
         val loadControl = androidx.media3.exoplayer.DefaultLoadControl.Builder()
-            .setBufferDurationsMs(15_000, 30_000, 600, 2_500)
-            .setTargetBufferBytes(64 * 1024 * 1024)
+            .setBufferDurationsMs(minBufMs, maxBufMs, playBufMs, rebufMs)
+            .setTargetBufferBytes(targetBytes)
             .setPrioritizeTimeOverSizeThresholds(false)
             .build()
-        val renderersFactory = androidx.media3.exoplayer.DefaultRenderersFactory(this)
+        val initPrefs = PlaybackPreferences(this)
+        AudioSyncController.setOffsetMs(initPrefs[PlaybackPreferences.audioOffsetMs])
+        val decoderMode = initPrefs[PlaybackPreferences.audioDecoderMode]
+        val extensionMode = if (decoderMode == "FFMPEG_PREFER") {
+            androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER
+        } else {
+            androidx.media3.exoplayer.DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON
+        }
+        val renderersFactory = object : androidx.media3.exoplayer.DefaultRenderersFactory(this) {
+            override fun buildVideoRenderers(
+                context: android.content.Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: androidx.media3.exoplayer.mediacodec.MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: android.os.Handler,
+                eventListener: androidx.media3.exoplayer.video.VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: java.util.ArrayList<androidx.media3.exoplayer.Renderer>,
+            ) {
+                out.add(
+                    HdrAwareVideoRenderer(
+                        context,
+                        codecAdapterFactory,
+                        mediaCodecSelector,
+                        allowedVideoJoiningTimeMs,
+                        enableDecoderFallback,
+                        eventHandler,
+                        eventListener,
+                        MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                    ),
+                )
+                // 硬件解码器首位优先；追加 FFmpeg 视频软解（内置 libdav1d AV1 软解）作为老/中端盒子无硬解兜底。
+                val ffmpegVideoReady = runCatching {
+                    io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.isAvailable()
+                }.getOrDefault(false)
+                if (ffmpegVideoReady) {
+                    out.add(
+                        io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegVideoRenderer(
+                            allowedVideoJoiningTimeMs,
+                            eventHandler,
+                            eventListener,
+                            MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY,
+                        ),
+                    )
+                }
+                val av1Soft = if (ffmpegVideoReady) runCatching {
+                    io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.supportsFormat("video/av01")
+                }.getOrDefault(false) else false
+                android.util.Log.i("FreedeskPlayback", "videoRenderers=${out.size} ffmpegVideoReady=$ffmpegVideoReady av1Dav1dSoftDecode=$av1Soft")
+            }
+
+            override fun buildAudioSink(
+                context: android.content.Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): androidx.media3.exoplayer.audio.AudioSink =
+                androidx.media3.exoplayer.audio.DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(enableFloatOutput)
+                    .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
+                    .setAudioProcessors(arrayOf(AudioDelayProcessor()))
+                    .build()
+
+            override fun buildAudioRenderers(
+                context: android.content.Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: androidx.media3.exoplayer.mediacodec.MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                audioSink: androidx.media3.exoplayer.audio.AudioSink,
+                eventHandler: android.os.Handler,
+                eventListener: androidx.media3.exoplayer.audio.AudioRendererEventListener,
+                out: java.util.ArrayList<androidx.media3.exoplayer.Renderer>,
+            ) {
+                super.buildAudioRenderers(
+                    context, extensionRendererMode, mediaCodecSelector, enableDecoderFallback,
+                    audioSink, eventHandler, eventListener, out,
+                )
+                val ffmpegAvailable = runCatching {
+                    io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.isAvailable()
+                }.getOrDefault(false)
+                if (ffmpegAvailable && out.none { it is io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer }) {
+                    val renderer = io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer(eventHandler, eventListener, audioSink)
+                    if (extensionRendererMode == EXTENSION_RENDERER_MODE_PREFER) out.add(0, renderer) else out.add(renderer)
+                }
+                val hasFfmpegRenderer = out.any { it is io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegAudioRenderer }
+                val eac3Supported = if (ffmpegAvailable) runCatching {
+                    io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.supportsFormat("audio/eac3")
+                }.getOrDefault(false) else false
+                android.util.Log.i(
+                    "FreedeskPlayback",
+                    "audioRenderers=${out.size} ffmpegAvailable=$ffmpegAvailable hasFfmpegRenderer=$hasFfmpegRenderer eac3SoftDecode=$eac3Supported version=${if (ffmpegAvailable) io.github.anilbeesetti.nextlib.media3ext.ffdecoder.FfmpegLibrary.getVersion() else "none"}",
+                )
+            }
+        }
+            .setExtensionRendererMode(extensionMode)
             .setEnableDecoderFallback(true)
         var downgradedMediaId = ""
         var containerFallbackMediaId = ""
@@ -516,7 +705,11 @@ class PlaybackService : MediaSessionService() {
                             if (episodeUrl.startsWith("http://") || episodeUrl.startsWith("https://")) HostHttp.prefetchDns(episodeUrl)
                             val source = store.source(sourceId)?.also { cachedSources.put(it.id, it) }
                                 ?.takeIf { it.enabled && it.supported && it.kind in setOf(3, 4) } ?: return@launch
-                            if (shouldSkipAutoPrefetchPlayback(source, lineName, episodeUrl)) return@launch
+                            if (shouldSkipAutoPrefetchPlayback(source, lineName, episodeUrl)) {
+                                // 4K 网盘源不预调 playerContent 避免风控，但仍静默确保 :sources 保护壳与连接处于热态。
+                                if (source.kind == 3) (application as FreedeskApplication).sourceRuntime.warmup(source)
+                                return@launch
+                            }
                             val key = stableId(source.id, source.configDigest, lineName, episodeUrl)
                             val existing = prefetchedPlayback.get(key)
                             if (existing != null && existing.digest == source.configDigest &&
@@ -768,7 +961,7 @@ class PlaybackService : MediaSessionService() {
                 }.onFailure { android.util.Log.e("FreedeskPlayback", "Video session persistence failed", it) }
             }
         }
-        fun recoverLive(resetWindow: Boolean, stalled: Boolean = false, denied: Boolean = false) {
+        fun recoverLive(resetWindow: Boolean, stalled: Boolean = false, denied: Boolean = false, errorSummary: String = "") {
             val item = player.currentMediaItem ?: return
             val extras = item.mediaMetadata.extras ?: return
             if (extras.getString("domain") != "live" || !player.playWhenReady) return
@@ -787,17 +980,27 @@ class PlaybackService : MediaSessionService() {
                 if (player.currentMediaItem?.mediaId != item.mediaId || !player.playWhenReady) return@launch
                 if (stalled && player.playbackState != Player.STATE_BUFFERING) return@launch
                 if (valid && !denied && resetWindow && routes.canResetWindow(item, stalled) && liveWindowRecoveries.add(url)) {
-                    if (stalled) { notice("直播缓冲超时，正在重新定位直播窗口（本线路限一次）"); player.stop() }
+                    if (stalled) { notice("直播缓冲超时，正在重新定位直播窗口"); player.stop() }
                     player.seekToDefaultPosition(); player.prepare()
                     return@launch
                 }
                 val fallback = if (valid) routes.fallback(item, denied) else null
-                if (fallback != null) { player.setMediaItem(fallback); player.prepare() }
-                else if (stalled) {
-                    val reason = if (valid) LiveRouting.state.value?.takeIf { it.itemId == item.mediaId }?.message
-                        else "直播来源已变化 · 请重新选择频道"
-                    notice(reason ?: "直播未能自动恢复 · 请查看线路或重试")
-                    player.pause(); player.stop()
+                if (fallback != null) {
+                    val nextUrl = fallback.localConfiguration?.uri?.toString().orEmpty()
+                    if (nextUrl.isNotBlank()) HostHttp.prefetchDns(nextUrl)
+                    player.setMediaItem(fallback); player.prepare()
+                } else {
+                    if (errorSummary.isNotBlank()) {
+                        session?.let { active -> active.connectedControllers.forEach { controller ->
+                            active.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED, errorSummary))
+                        } }
+                    }
+                    if (stalled) {
+                        val reason = if (valid) LiveRouting.state.value?.takeIf { it.itemId == item.mediaId }?.message
+                            else "直播来源已变化 · 请重新选择频道"
+                        notice(reason ?: "当前频道所有备用线路均不可用 · 请切换其他频道")
+                        player.pause(); player.stop()
+                    }
                 }
             }
         }
@@ -810,6 +1013,7 @@ class PlaybackService : MediaSessionService() {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) player.currentMediaItem?.takeIf { it.mediaMetadata.extras?.getBoolean("removeAfterPlay") == true }?.let { removeSong(it.mediaId) }
+                syncRuntimePlaybackState(player)
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 vodRecoveryJob?.cancel()
@@ -872,27 +1076,96 @@ class PlaybackService : MediaSessionService() {
                     player.prepare()
                     return
                 }
-                // 点播（VOD）网络/HTTP/代理瞬断或签名过期：自动原位重连 + 静默重新解析续播（最多 2 次）。
                 val httpStatus = liveHttpStatus(error)
+                // 若当前播放失败（过期直链/HTTP 错误/解封装异常），立即失效该条目的短期解析缓存，确保重试或重进重新解析。
+                currentItem?.mediaMetadata?.extras?.let { errExtras ->
+                    val errMedia = errExtras.getString("media")?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                    val errSrc = errMedia?.let { cachedSources.get(it.sourceId) ?: store.source(it.sourceId) }
+                    if (errSrc != null) {
+                        val errLine = errExtras.getString("line").orEmpty()
+                        val errEp = originalEpisode(currentItem)
+                        recentResolvedPlayback.remove(stableId(errSrc.id, errSrc.configDigest, errLine, errEp.url))
+                    }
+                }
+                // 同集画质阶梯降档（P0-2）：先在同集候选（4K 原画 -> 1080P -> 720P -> 回环代理去壳直链兜底）内降档，耗尽后再跨线路切换。
+                val currentUri = currentItem?.localConfiguration?.uri?.toString().orEmpty()
+                val baseResolved = if (currentId.isNotBlank()) {
+                    resolvedPlayback.get(currentId) ?: resolvedPlaybackByUrl.get(currentUri)
+                } else null
+                if (itemDomain == "vod" && currentItem != null && player.playWhenReady &&
+                    baseResolved != null && baseResolved.qualityCandidates.size > 1
+                ) {
+                    val curQualityIdx = qualityCandidateIndices[currentId] ?: 0
+                    val nextQuality = selectNextQualityCandidate(
+                        candidates = baseResolved.qualityCandidates,
+                        currentIndex = curQualityIdx,
+                        errorCode = error.errorCode,
+                        httpStatus = httpStatus,
+                        unrecognizedContainer = unrecognizedContainer,
+                    )
+                    val index = player.currentMediaItemIndex
+                    if (nextQuality != null && index in 0 until player.mediaItemCount) {
+                        val (nextIdx, nextCandidate) = nextQuality
+                        qualityCandidateIndices[currentId] = nextIdx
+                        containerFallbackMediaId = ""
+                        containerFallbackStage = 0
+                        val savedPos = player.currentPosition.coerceAtLeast(0L)
+                        val mergedHeaders = if (nextCandidate.headers.isNotEmpty()) nextCandidate.headers else baseResolved.headers
+                        val updatedResolved = baseResolved.copy(url = nextCandidate.url, headers = mergedHeaders)
+                        resolvedPlayback.put(currentId, updatedResolved)
+                        resolvedPlaybackByUrl.put(nextCandidate.url, updatedResolved)
+                        val src = currentItem.mediaMetadata.extras?.getString("media")
+                            ?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                            ?.let { cachedSources.get(it.sourceId) ?: store.source(it.sourceId) }
+                        preparedSourceHeaders.put(currentId, SourceHttpRedirects.playbackHeaders(src, nextCandidate.url))
+                        val nextLabel = nextCandidate.label.ifBlank { if (nextCandidate.fallbackOnly) "直链兜底" else "备用画质" }
+                        val noticedExtras = Bundle(currentItem.mediaMetadata.extras ?: Bundle()).apply {
+                            putString("nextNotice", "当前画质不可用，已切换至「$nextLabel」")
+                        }
+                        val nextItem = currentItem.buildUpon()
+                            .setUri(nextCandidate.url)
+                            .setMimeType(null)
+                            .setMediaMetadata(currentItem.mediaMetadata.buildUpon().setExtras(noticedExtras).build())
+                            .build()
+                        android.util.Log.i("FreedeskPlayback", "vod quality fallback idx=$curQualityIdx->$nextIdx label=$nextLabel fallbackOnly=${nextCandidate.fallbackOnly} code=${error.errorCodeName} mediaId=${currentId.take(12)}")
+                        val rebuiltQueue = (0 until player.mediaItemCount).map { pos ->
+                            if (pos == index) nextItem else player.getMediaItemAt(pos)
+                        }
+                        player.setMediaItems(rebuiltQueue, index, savedPos)
+                        player.prepare()
+                        player.play()
+                        return
+                    }
+                }
+                // 点播（VOD）网络/HTTP/代理瞬断或签名过期：自动原位重连 + 静默重新解析续播（最多 2 次）。
                 val unresolvableHost = generateSequence<Throwable>(error) { it.cause }.take(8).any { it is java.net.UnknownHostException }
+                val savedPos = player.currentPosition.coerceAtLeast(0L)
                 val startupLineFallbackEligible = shouldTriggerVodStartupLineFallback(
                     errorCode = error.errorCode,
                     unrecognizedContainer = unrecognizedContainer,
                     httpStatus = httpStatus,
                     unresolvableHost = unresolvableHost,
                 )
-                val hasStartupFallbackLines = player.currentPosition <= 0L && unresolvableHost &&
-                    currentItem?.mediaMetadata?.extras?.getString("media")
-                        ?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
-                        ?.let { it.lines.size > 1 } == true
+                val parsedSourceMedia = currentItem?.mediaMetadata?.extras?.getString("media")
+                    ?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
+                val hasFallbackLines = parsedSourceMedia != null && parsedSourceMedia.lines.size > 1
+                val skipReconnectForLineFallback = shouldSkipVodReconnectForLineFallback(
+                    currentPositionMs = savedPos,
+                    hasFallbackLines = hasFallbackLines,
+                    errorCode = error.errorCode,
+                    unrecognizedContainer = unrecognizedContainer,
+                    httpStatus = httpStatus,
+                    unresolvableHost = unresolvableHost,
+                )
+                val fatalHttpNoReconnect = httpStatus in setOf(401, 403, 410) || (httpStatus == 404 && savedPos <= 0L)
+                var reconnectExhausted = false
                 if (itemDomain == "vod" && currentItem != null && player.playWhenReady &&
-                    error.errorCode in 2000..2999 && httpStatus !in setOf(401, 403) && !hasStartupFallbackLines
+                    error.errorCode in 2000..2999 && !fatalHttpNoReconnect && !skipReconnectForLineFallback
                 ) {
                     val attempts = vodAutoReconnectAttempts.compute(currentId) { _, prev -> (prev ?: 0) + 1 } ?: 1
                     if (attempts <= 2) {
-                        val savedPos = player.currentPosition.coerceAtLeast(0L)
                         val index = player.currentMediaItemIndex
-                        android.util.Log.w("FreedeskPlayback", "vod network error code=${error.errorCodeName} attempt=$attempts/2 pos=$savedPos")
+                        android.util.Log.w("FreedeskPlayback", "vod network error code=${error.errorCodeName} http=$httpStatus attempt=$attempts/2 pos=$savedPos")
                         if (attempts == 1 && httpStatus == null) {
                             if (savedPos > 0L) player.seekTo(savedPos)
                             player.prepare()
@@ -909,7 +1182,8 @@ class PlaybackService : MediaSessionService() {
                                     delay(if (attempts == 1) 400L else 800L)
                                     val sourceMedia = payload?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
                                     val rebuilt = if (sourceMedia != null) {
-                                        resolveItem(buildPlaybackItem(sourceMedia, rawEpisode, lineName, payload), sourceMedia)
+                                        // 必须复用当前 currentId 作为 queueId，否则每次重连都会生成新 UUID 导致重连计数器永远重置为 1/2 死循环。
+                                        resolveItem(buildPlaybackItem(sourceMedia, rawEpisode, lineName, payload, queueId = currentId), sourceMedia, forceFreshResolve = true)
                                     } else currentItem
                                     if (player.currentMediaItem?.mediaId != currentId) return@launch
                                     val noticedExtras = Bundle(rebuilt.mediaMetadata.extras ?: Bundle()).apply {
@@ -919,11 +1193,13 @@ class PlaybackService : MediaSessionService() {
                                         .setMediaMetadata(rebuilt.mediaMetadata.buildUpon().setExtras(noticedExtras).build())
                                         .build()
                                     if (index in 0 until player.mediaItemCount && player.getMediaItemAt(index).mediaId == currentId) {
-                                        player.replaceMediaItem(index, updated)
+                                        val rebuiltQueue = (0 until player.mediaItemCount).map { pos ->
+                                            if (pos == index) updated else player.getMediaItemAt(pos)
+                                        }
+                                        player.setMediaItems(rebuiltQueue, index, savedPos)
                                     } else {
                                         player.setMediaItem(updated, savedPos)
                                     }
-                                    if (savedPos > 0L) player.seekTo(savedPos)
                                     player.prepare()
                                     player.play()
                                     return@launch
@@ -935,25 +1211,35 @@ class PlaybackService : MediaSessionService() {
                             }
                             return
                         }
+                    } else {
+                        reconnectExhausted = true
+                        vodAutoReconnectAttempts.remove(currentId)
                     }
                 }
-                // 点播（VOD）首帧即遇到不可解封装/畸形清单载荷、失效域名或 401/403/404/410 拒访：
-                // 若同影片还有未尝试过的备用线路，自动切换至下一条可用线路（优先直连线、跨网盘去重）实现一点即播。
+                // 点播（VOD）自动换线：
+                // 1) 首帧即遇到不可解封装/畸形清单载荷、失效域名或 401/403/404/410 拒访时直接秒切下一条可用线路；
+                // 2) 原位重连 2 次耗尽后（含超时/5xx/播放中途断流）自动携带当前进度切至备用线路续播。
+                val lineFallbackEligible = shouldFallbackVodLineAfterError(
+                    currentPositionMs = savedPos,
+                    startupLineFallbackEligible = startupLineFallbackEligible,
+                    reconnectExhausted = reconnectExhausted,
+                    errorCode = error.errorCode,
+                )
                 if (itemDomain == "vod" && currentItem != null && player.playWhenReady &&
-                    player.currentPosition <= 0L && vodRecoveryJob?.isActive != true &&
-                    startupLineFallbackEligible
+                    vodRecoveryJob?.isActive != true && lineFallbackEligible
                 ) {
                     val extras = currentItem.mediaMetadata.extras
                     val payload = extras?.getString("media")
                     val rawEpisode = originalEpisode(currentItem)
                     val lineName = extras?.getString("line").orEmpty()
-                    val sourceMedia = payload?.let { runCatching { readPlaybackMedia(it) }.getOrNull() }
-                    if (sourceMedia != null && sourceMedia.lines.size > 1) {
+                    val sourceMedia = parsedSourceMedia
+                    if (sourceMedia != null && payload != null && sourceMedia.lines.size > 1) {
                         val tried = vodFailedPlaybackLines.computeIfAbsent(sourceMedia.id) { java.util.Collections.synchronizedSet(mutableSetOf()) }
                         tried.add(lineName)
-                        val candidates = prioritizeVodFallbackLines(sourceMedia, lineName, rawEpisode, triedLines = tried, maxCandidates = 2)
-                        if (candidates.isNotEmpty() && tried.size <= 3) {
+                        val candidates = prioritizeVodFallbackLines(sourceMedia, lineName, rawEpisode, triedLines = tried, maxCandidates = 3)
+                        if (candidates.isNotEmpty() && tried.size <= 4) {
                             val index = player.currentMediaItemIndex
+                            vodAutoReconnectAttempts.remove(currentId)
                             vodRecoveryJob = scope.launch {
                                 for ((altLine, altEp) in candidates) {
                                     tried.add(altLine)
@@ -961,20 +1247,25 @@ class PlaybackService : MediaSessionService() {
                                         resolveItem(buildPlaybackItem(sourceMedia, altEp, altLine, payload), sourceMedia)
                                     }.getOrNull() ?: continue
                                     if (player.currentMediaItem?.mediaId != currentId) return@launch
+                                    val switchNotice = if (savedPos > 0L) {
+                                        "原线路「$lineName」连接中断，已自动切换至「$altLine」续播"
+                                    } else {
+                                        "原线路「$lineName」无法播放，已自动切换至「$altLine」"
+                                    }
                                     val noticedExtras = Bundle(rebuilt.mediaMetadata.extras ?: Bundle()).apply {
-                                        putString("nextNotice", "原线路「$lineName」无法播放，已自动切换至「$altLine」")
+                                        putString("nextNotice", switchNotice)
                                     }
                                     val updated = rebuilt.buildUpon()
                                         .setMediaMetadata(rebuilt.mediaMetadata.buildUpon().setExtras(noticedExtras).build())
                                         .build()
-                                    android.util.Log.i("FreedeskPlayback", "vod startup line fallback from=$lineName to=$altLine mediaId=${currentId.take(12)}")
+                                    android.util.Log.i("FreedeskPlayback", "vod line fallback from=$lineName to=$altLine pos=$savedPos http=$httpStatus mediaId=${currentId.take(12)}")
                                     if (index in 0 until player.mediaItemCount && player.getMediaItemAt(index).mediaId == currentId) {
                                         val rebuiltQueue = (0 until player.mediaItemCount).map { pos ->
                                             if (pos == index) updated else player.getMediaItemAt(pos)
                                         }
-                                        player.setMediaItems(rebuiltQueue, index, 0L)
+                                        player.setMediaItems(rebuiltQueue, index, savedPos)
                                     } else {
-                                        player.setMediaItem(updated, 0L)
+                                        player.setMediaItem(updated, savedPos)
                                     }
                                     player.prepare()
                                     player.play()
@@ -987,9 +1278,10 @@ class PlaybackService : MediaSessionService() {
                                     in 4000..4999 -> PlaybackFailureStage.DECODER
                                     else -> PlaybackFailureStage.PLAYER
                                 }
+                                val statusSuffix = httpStatus?.let { " · HTTP $it" }.orEmpty()
                                 session?.let { active -> active.connectedControllers.forEach { controller ->
                                     active.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED,
-                                        "${fallbackStage.name} · ${fallbackStage.label} · ${error.errorCodeName}"))
+                                        "${fallbackStage.name} · ${fallbackStage.label} · ${error.errorCodeName}$statusSuffix"))
                                 } }
                             }
                             return
@@ -1002,12 +1294,21 @@ class PlaybackService : MediaSessionService() {
                     in 4000..4999 -> PlaybackFailureStage.DECODER
                     else -> PlaybackFailureStage.PLAYER
                 }
-                session?.let { active -> active.connectedControllers.forEach { controller ->
-                    active.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED,
-                        "${stage.name} · ${stage.label} · ${error.errorCodeName}"))
-                } }
-                recoverLive(error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
-                    denied = httpStatus in setOf(401, 403))
+                val statusSuffix = httpStatus?.let { " · HTTP $it" }.orEmpty()
+                val summary = "${stage.name} · ${stage.label} · ${error.errorCodeName}$statusSuffix"
+                val isLiveCurrent = player.currentMediaItem?.mediaMetadata?.extras?.getString("domain") == "live"
+                if (isLiveCurrent) {
+                    // 直播优先自动切入备选线路，仅当全部线路耗尽后才向 UI 发送错误提示，消除换线报错闪烁。
+                    recoverLive(
+                        resetWindow = error.errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW,
+                        denied = httpStatus in setOf(401, 403),
+                        errorSummary = summary,
+                    )
+                } else {
+                    session?.let { active -> active.connectedControllers.forEach { controller ->
+                        active.sendError(controller, androidx.media3.session.SessionError(androidx.media3.session.SessionError.ERROR_NOT_SUPPORTED, summary))
+                    } }
+                }
             }
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 if (isPlaying && player.playbackState == Player.STATE_READY) {
@@ -1017,6 +1318,7 @@ class PlaybackService : MediaSessionService() {
                     }
                 }
                 savePosition()
+                syncRuntimePlaybackState(player)
             }
             override fun onEvents(player: Player, events: Player.Events) {
                 val observed = player.currentMediaItem
@@ -1040,6 +1342,7 @@ class PlaybackService : MediaSessionService() {
                 if (player.mediaItemCount == 0 && pendingMediaChange == null && pendingMediaJob?.isActive != true) {
                     resolvedPlayback.evictAll()
                     resolvedPlaybackByUrl.evictAll()
+                    qualityCandidateIndices.clear()
                 }
                 if (restoring) return
                 if (player.mediaItemCount == 0) {
@@ -1146,6 +1449,7 @@ class PlaybackService : MediaSessionService() {
         scope.launch {
             while (isActive) {
                 syncRuntimeLeases()
+                session?.player?.let(::syncRuntimePlaybackState)
                 for ((lease, owner) in runtimeLeases.entries.toList()) {
                     try {
                         (application as FreedeskApplication).sourceRuntime.call(owner.source, "leaseKeep", JSONObject().put("lease", lease))
@@ -1184,24 +1488,50 @@ class PlaybackService : MediaSessionService() {
         }
     }
 
+    private fun syncRuntimePlaybackState(player: Player) {
+        val state = player.playbackState
+        val item = player.currentMediaItem
+        val uri = item?.localConfiguration?.uri?.toString().orEmpty()
+        val resolved = item?.let { resolvedPlayback.get(it.mediaId) ?: resolvedPlaybackByUrl.get(uri) }
+        val active = item != null &&
+            player.playerError == null &&
+            state in setOf(Player.STATE_BUFFERING, Player.STATE_READY) &&
+            (resolved?.lease?.isNotBlank() == true || (resolved != null && isLoopbackProxyUrl(uri)))
+        (application as FreedeskApplication).sourceRuntime.setPlaybackActive(active)
+    }
+
     private fun syncRuntimeLeases() {
         val player = session?.player ?: return
         val active = if (player.playbackState == Player.STATE_ENDED || player.playerError != null) emptySet() else
             (0 until player.mediaItemCount).mapNotNull { resolvedPlayback.get(player.getMediaItemAt(it).mediaId)?.lease?.takeIf(String::isNotBlank) }.toSet()
         val now = android.os.SystemClock.elapsedRealtime()
         runtimeLeases.forEach { (lease, owner) ->
-            if (lease in active) owner.used = true
-            else if (owner.used || now - owner.created >= 40_000) {
+            if (lease in active) {
+                owner.used = true
+                owner.retiredAt = 0L
+            } else if (owner.used) {
+                if (owner.retiredAt == 0L) {
+                    owner.retiredAt = now
+                } else if (now - owner.retiredAt >= 60_000L) {
+                    if (runtimeLeases.remove(lease, owner)) (application as FreedeskApplication).sourceRuntime.release(owner.source, lease)
+                }
+            } else if (now - owner.created >= 60_000L) {
                 if (runtimeLeases.remove(lease, owner)) (application as FreedeskApplication).sourceRuntime.release(owner.source, lease)
             }
         }
     }
 
-    private fun loadErrorPolicy(live: Boolean) = object : DefaultLoadErrorHandlingPolicy(4) {
+    private fun loadErrorPolicy(live: Boolean) = object : DefaultLoadErrorHandlingPolicy(if (live) 1 else 4) {
         override fun getRetryDelayMsFor(errorInfo: androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-            val http = if (live) liveHttpStatus(errorInfo.exception) else null
-            if (http in setOf(401, 403) ||
-                errorInfo.mediaLoadData.dataType == C.DATA_TYPE_MANIFEST && http in setOf(404, 410)) return C.TIME_UNSET
+            if (live) {
+                val http = liveHttpStatus(errorInfo.exception)
+                if (http in setOf(401, 403, 404, 410, 451, 500, 502, 503)) return C.TIME_UNSET
+                val fastFailNet = generateSequence<Throwable>(errorInfo.exception) { it.cause }.take(8).any {
+                    it is java.net.UnknownHostException || it is javax.net.ssl.SSLHandshakeException
+                }
+                if (fastFailNet) return C.TIME_UNSET
+                return if (errorInfo.errorCount <= 1) 300L else C.TIME_UNSET
+            }
             val denied = generateSequence<Throwable>(errorInfo.exception) { it.cause }.take(10).any {
                 it is com.hierynomus.mssmb2.SMBApiException && it.statusCode in setOf(0xc000006dL, 0xc0000022L, 0xc000006aL, 0xc0000234L)
             }
@@ -1268,8 +1598,10 @@ class PlaybackService : MediaSessionService() {
         saveMusicQueue()
         runtimeLeases.forEach { (lease, owner) -> (application as FreedeskApplication).sourceRuntime.release(owner.source, lease) }
         runtimeLeases.clear()
+        (application as FreedeskApplication).sourceRuntime.setPlaybackActive(false)
         resolvedPlayback.evictAll()
         resolvedPlaybackByUrl.evictAll()
+        qualityCandidateIndices.clear()
         if (::equalizer.isInitialized) equalizer.close()
         liveRecovery?.cancel()
         liveRouting?.close()
@@ -1389,6 +1721,42 @@ internal fun prioritizeVodFallbackLines(
     return (directLines + otherCloudLines).take(minOf(maxCandidates, 3))
 }
 
+internal fun selectNextQualityCandidate(
+    candidates: List<PlaybackQualityCandidate>,
+    currentIndex: Int,
+    errorCode: Int,
+    httpStatus: Int?,
+    unrecognizedContainer: Boolean,
+): Pair<Int, PlaybackQualityCandidate>? {
+    if (candidates.size <= 1 || currentIndex !in candidates.indices) return null
+    val current = candidates[currentIndex]
+    val isDecoderError = errorCode in 4000..4999
+    val isHttpError = errorCode == androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS &&
+        httpStatus in setOf(401, 403, 404, 410)
+    val isProxyUnreachable = errorCode in setOf(
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+    ) || (httpStatus != null && httpStatus in 500..599) ||
+        (current.isLoopbackProxy && errorCode in 2000..2999 && httpStatus !in setOf(401, 403, 404, 410))
+    val isParsingError = unrecognizedContainer || errorCode in setOf(
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
+        androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
+    )
+    if (!isDecoderError && !isHttpError && !isParsingError && !isProxyUnreachable) return null
+    for (idx in (currentIndex + 1) until candidates.size) {
+        val candidate = candidates[idx]
+        if (candidate.fallbackOnly) {
+            // 安全门槛：去壳直链兜底仅在当前候选为回环代理且失败属于代理不可达/超时/5xx 时激活。
+            if (current.isLoopbackProxy && isProxyUnreachable) return idx to candidate
+            continue
+        }
+        return idx to candidate
+    }
+    return null
+}
+
 internal fun shouldTriggerVodStartupLineFallback(
     errorCode: Int,
     unrecognizedContainer: Boolean,
@@ -1402,6 +1770,26 @@ internal fun shouldTriggerVodStartupLineFallback(
         androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_MALFORMED,
         androidx.media3.common.PlaybackException.ERROR_CODE_PARSING_MANIFEST_UNSUPPORTED,
     )
+
+/** 首帧即遇到明确坏链（401/403/404/410、域名失效、容器/清单畸形）且有备用线时，直接跳过原位重连秒切下一线路。 */
+internal fun shouldSkipVodReconnectForLineFallback(
+    currentPositionMs: Long,
+    hasFallbackLines: Boolean,
+    errorCode: Int,
+    unrecognizedContainer: Boolean,
+    httpStatus: Int?,
+    unresolvableHost: Boolean,
+): Boolean = currentPositionMs <= 0L && hasFallbackLines &&
+    shouldTriggerVodStartupLineFallback(errorCode, unrecognizedContainer, httpStatus, unresolvableHost)
+
+/** 触发跨线路自动容灾：首帧致命坏链立即换线；原位重连耗尽（超时/5xx/中途断流）则携带进度切备用线续播。 */
+internal fun shouldFallbackVodLineAfterError(
+    currentPositionMs: Long,
+    startupLineFallbackEligible: Boolean,
+    reconnectExhausted: Boolean,
+    errorCode: Int,
+): Boolean = (currentPositionMs <= 0L && startupLineFallbackEligible) ||
+    (reconnectExhausted && (errorCode in 2000..2999 || errorCode in 3000..3999))
 
 /** 4K 网盘原画线路的 playerContent 常需触发网盘转存与 GoProxy 预分配（耗时可达 15–25s），
  * 详情页静默自动预热反而会长期占满 :sources 线程并触发网盘并发风控，故仅对轻量直链/非网盘源自动预热。 */

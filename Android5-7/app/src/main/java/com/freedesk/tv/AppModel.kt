@@ -33,6 +33,7 @@ data class AppState(
     val detail: Media? = null, val favorites: List<Media> = emptyList(), val history: List<History> = emptyList(),
     val music: List<Media> = emptyList(), val searches: List<String> = emptyList(),
     val busy: Boolean = false, val message: String = "", val pageNumber: Int = 1, val pageCount: Int = 1,
+    val pageCountKnown: Boolean = true, val catalogPaginated: Boolean = true,
     val importPreview: ImportResult? = null, val importReturnTarget: String = "", val importHasParent: Boolean = false, val searchText: String = "",
     val repositoryDeletion: LibraryStore.RepositoryDeletion? = null,
     val revisionHistory: LibraryStore.RevisionHistory? = null,
@@ -46,7 +47,9 @@ data class AppState(
     val epgFetchedAt: Long = 0, val epgLastAttempt: Long = 0, val epgRefreshing: Boolean = false,     val liveAnchor: String = "", val reminderNavigation: Int = 0,
     val importChain: List<String> = emptyList(), val revisions: Map<String, Int> = emptyMap(),
     val migrationPreview: MigrationPreview? = null, val migrationUndoPreview: MigrationUndoPreview? = null,
-    val migrationUndoAvailable: Boolean = false, val updateProgress: Int = -1, val updateReady: Pair<String, String>? = null, val updateOffer: UpdateOffer? = null
+    val migrationUndoAvailable: Boolean = false, val updateProgress: Int = -1, val updateReady: Pair<String, String>? = null, val updateOffer: UpdateOffer? = null,
+    val panConfigPrompt: PanConfigRequest? = null,
+    val actionQrDialog: Pair<String, String>? = null
 ) {
     val enabledRepositoryOrigins: Set<String> by lazy(LazyThreadSafetyMode.PUBLICATION) {
         enabledRepositories ?: listOfNotNull(activeRepository).toSet()
@@ -179,7 +182,7 @@ class AppModel internal constructor(application: Application, private val store:
         val focus = catalogFocus.takeIf { pair -> state.items.any { it.id == pair.first } } ?: (state.catalogAnchor to state.catalogAnchorIndex)
         val snapshot = CatalogBrowseSnapshot(source, state.enabledRepositoryOrigins.toSet(), state.category,
             state.selectedFilters.toMap(), CatalogPage(state.categories, state.items, state.pageNumber, state.pageCount,
-                sourceFilters = state.sourceFilters), state.catalogNextPage, state.catalogHasMore, state.catalogRoute,
+                sourceFilters = state.sourceFilters, pageCountKnown = state.pageCountKnown), state.catalogNextPage, state.catalogHasMore, state.catalogRoute,
             focus.first, focus.second, catalogLoadedAt)
         if (source.kind == 3) runtimeSessionCache.rememberBrowse(snapshot)
         else catalogPageCache.rememberBrowse(snapshot)
@@ -215,6 +218,17 @@ class AppModel internal constructor(application: Application, private val store:
         refreshPersonal()
         viewModelScope.launch { restorePlaybackRoute() }
         viewModelScope.launch(Dispatchers.IO) { runCatching { (application as FreedeskApplication).reminders.restore() } }
+        // 首页首帧稳定后延迟 1000ms 后台静默预热 :sources 进程及当前仓共用保护壳（避免首次切入 4K 子源冷启卡顿）
+        viewModelScope.launch {
+            delay(1_000L)
+            val dynamicSources = mutable.value.contentSources.filter { it.enabled && it.kind == 3 && it.runtimeApproved }
+            if (dynamicSources.isNotEmpty()) {
+                val preferred = dynamicSources.firstOrNull { !isPanConfigSource(it) && it.name.contains("4k", ignoreCase = true) }
+                    ?: dynamicSources.firstOrNull { !isPanConfigSource(it) }
+                    ?: dynamicSources.first()
+                (application as FreedeskApplication).sourceRuntime.warmup(preferred)
+            }
+        }
     }
 
     private suspend fun restorePlaybackRoute() {
@@ -301,7 +315,7 @@ class AppModel internal constructor(application: Application, private val store:
                     activeRepository = loaded.activeRepository, enabledRepositories = enabled, repositories = loaded.repositories)
                 if (!changed) next else next.copy(selectedSource = "", selectedSourceDigest = "", categories = emptyList(), category = "", items = emptyList(),
                     sourceFilters = emptyMap(), selectedFilters = emptyMap(), detail = null, catalogAnchor = "", catalogAnchorIndex = -1,
-                    pageNumber = 1, pageCount = 1, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "")
+                    pageNumber = 1, pageCount = 1, pageCountKnown = true, catalogPaginated = true, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "")
             }
             restoreSourceBatch()
         }
@@ -429,7 +443,7 @@ class AppModel internal constructor(application: Application, private val store:
         mutable.update { it.copy(activeRepository = origin, enabledRepositories = enabled, selectedSource = "", selectedSourceDigest = "", categories = emptyList(),
             category = "", items = emptyList(), detail = null, sourceFilters = emptyMap(), selectedFilters = emptyMap(),
             catalogAnchor = "", catalogAnchorIndex = -1, catalogAnchorSource = "", catalogAnchorGroupIndex = -1,
-            searchStatuses = emptyList(), pageNumber = 1, pageCount = 1, epg = null, epgUrl = "", epgMessage = "未配置节目单",
+            searchStatuses = emptyList(), pageNumber = 1, pageCount = 1, pageCountKnown = true, catalogPaginated = true, epg = null, epgUrl = "", epgMessage = "未配置节目单",
             epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "", revisionHistory = null, revisionRestore = null, repositoryDeletion = null, message = "已切换内容仓库，旧仓收藏与历史保留") }
         if (directory) openSavedRepository()
     }
@@ -450,7 +464,7 @@ class AppModel internal constructor(application: Application, private val store:
                 mutable.update { it.copy(enabledRepositories = enabled, selectedSource = "", selectedSourceDigest = "", categories = emptyList(),
                     category = "", items = emptyList(), detail = null, sourceFilters = emptyMap(), selectedFilters = emptyMap(),
                     searchStatuses = emptyList(), catalogAnchor = "", catalogAnchorIndex = -1, catalogAnchorSource = "", catalogAnchorGroupIndex = -1,
-                    pageNumber = 1, pageCount = 1, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0,
+                    pageNumber = 1, pageCount = 1, pageCountKnown = true, catalogPaginated = true, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0,
                     epgLastAttempt = 0, liveAnchor = "", message = "已停用此仓库，旧仓结果已清除；需要时可重新启用") }
                 return
             }
@@ -469,10 +483,31 @@ class AppModel internal constructor(application: Application, private val store:
         cancel()
         clearImportContext()
         val saved = if (name == "影视") cachedVodPage() else null
+        if (saved != null) {
+            catalogLoadedAt = saved.loadedAt
+            catalogFocus = saved.anchor to saved.anchorIndex
+        }
         mutable.update { it.copy(importPreview = null, importReturnTarget = "", importHasParent = false, page = name, detail = null,
             sourceBatchHistoryPhase = sourceBatchPhaseOnEntry(name, it),
-            items = emptyList(), catalogAnchor = "", catalogAnchorIndex = -1, catalogRestoring = saved != null,
-            categories = emptyList(), sourceFilters = emptyMap(), selectedFilters = emptyMap(), category = "", selectedSource = "",
+            items = saved?.page?.media ?: emptyList(),
+            catalogAnchor = saved?.anchor ?: "",
+            catalogAnchorIndex = saved?.anchorIndex ?: -1,
+            catalogRestoring = saved != null,
+            categories = saved?.page?.categories ?: emptyList(),
+            sourceFilters = saved?.page?.sourceFilters ?: emptyMap(),
+            selectedFilters = saved?.filters ?: emptyMap(),
+            category = saved?.category ?: "",
+            selectedSource = saved?.source?.id ?: "",
+            selectedSourceDigest = saved?.source?.configDigest ?: "",
+            pageNumber = saved?.page?.page ?: 1,
+            pageCount = saved?.page?.pageCount ?: 1,
+            pageCountKnown = saved?.page?.pageCountKnown ?: true,
+            catalogPaginated = saved?.let { isCatalogPaginated(it.source, it.category) } ?: true,
+            catalogNextPage = saved?.nextPage ?: 2,
+            catalogHasMore = saved?.hasMore ?: false,
+            catalogRoute = saved?.route ?: "",
+            catalogAppendError = "",
+            catalogLoadingMore = false,
             message = "", epg = null, epgUrl = "", epgMessage = "未配置节目单", searchStatuses = emptyList(), importChain = emptyList(),
             revisionHistory = null, revisionRestore = null, repositoryDeletion = null) }
         when (name) {
@@ -524,10 +559,10 @@ class AppModel internal constructor(application: Application, private val store:
             finally { if (updateGeneration == token) mutable.update { it.copy(busy = false) } }
         }
     }
-    private fun runRequest(block: suspend (Long) -> Unit) {
+    private fun runRequest(showBusy: Boolean = true, block: suspend (Long) -> Unit) {
         cancel()
         val token = generation
-        mutable.update { it.copy(busy = true, message = "") }
+        mutable.update { it.copy(busy = if (showBusy) true else it.busy, message = if (showBusy) "" else it.message) }
         request = viewModelScope.launch {
             try { block(token) }
             catch (e: TimeoutCancellationException) {
@@ -536,8 +571,17 @@ class AppModel internal constructor(application: Application, private val store:
             }
             catch (e: CancellationException) { throw e }
             catch (e: Exception) { if (generation == token) message(e.message?.substringBefore("http")?.take(240)?.ifBlank { "请求失败，请检查网络或换来源" } ?: "请求失败") }
-            finally { if (generation == token) mutable.update { it.copy(busy = false) } }
+            finally { if (generation == token && showBusy) mutable.update { it.copy(busy = false) } }
         }
+    }
+    private fun isCatalogPaginated(source: Source, category: String): Boolean = when (source.kind) {
+        -1 -> false
+        3, 4 -> category.isNotBlank()
+        else -> true
+    }
+    private fun computeCatalogHasMore(source: Source, category: String, page: Int, result: CatalogPage): Boolean {
+        if (!isCatalogPaginated(source, category) || result.media.isEmpty()) return false
+        return if (result.pageCountKnown) page < result.pageCount else true
     }
     fun browse(source: Source, category: String = "", page: Int = 1, liveAnchor: String = "", filters: Map<String, String>? = null, restoreCategory: Boolean = false, refresh: Boolean = false) {
         if (refresh) { catalogPageCache.clear(); runtimeSessionCache.clear(); detailSessionCache.clear(); catalogDiskCache.clear(); runtimeDiskCache.clear() }
@@ -560,12 +604,18 @@ class AppModel internal constructor(application: Application, private val store:
         val resolvedFilters = cachedPage?.sourceFilters?.takeIf { rows -> rows.isNotEmpty() }
             ?: if (sameSource && previous.sourceFilters.isNotEmpty()) previous.sourceFilters
             else cachedRuntimeMeta?.second.orEmpty()
+        val sameCategory = sameSource && previous.category == category && previous.selectedFilters == chosen
+        val initialPaginated = isCatalogPaginated(source, category)
         mutable.update { it.copy(selectedSource = source.id, selectedSourceDigest = source.configDigest, category = category, detail = null,
+            message = "",
             catalogRoute = route, catalogNextPage = page, catalogHasMore = false, catalogAppendError = "",
             items = cachedPage?.media ?: if (retainLive) it.items else emptyList(), catalogAnchor = "", catalogAnchorIndex = -1,
             categories = resolvedCategories,
             sourceFilters = resolvedFilters,
-            pageNumber = cachedPage?.page ?: if (sameSource) it.pageNumber else 1, pageCount = cachedPage?.pageCount ?: if (sameSource) it.pageCount else 1,
+            pageNumber = cachedPage?.page ?: if (sameCategory) it.pageNumber else 1,
+            pageCount = cachedPage?.pageCount ?: if (sameCategory) it.pageCount else 1,
+            pageCountKnown = cachedPage?.pageCountKnown ?: if (sameCategory) it.pageCountKnown else false,
+            catalogPaginated = initialPaginated,
             selectedFilters = chosen, epg = if (retainLive) it.epg else null, epgUrl = if (retainLive) it.epgUrl else "",
             epgMessage = if (retainLive) it.epgMessage else "未配置节目单", epgFetchedAt = if (retainLive) it.epgFetchedAt else 0,
             epgLastAttempt = if (retainLive) it.epgLastAttempt else 0, liveAnchor = if (retainLive && liveAnchor.isBlank()) it.liveAnchor else liveAnchor) }
@@ -576,8 +626,10 @@ class AppModel internal constructor(application: Application, private val store:
             catalogLoadedAt = android.os.SystemClock.elapsedRealtime()
             mutable.update {
                 it.copy(
+                    pageCountKnown = cachedPage.pageCountKnown,
+                    catalogPaginated = initialPaginated,
                     catalogNextPage = page + 1,
-                    catalogHasMore = page < cachedPage!!.pageCount && cachedPage.media.isNotEmpty(),
+                    catalogHasMore = computeCatalogHasMore(source, category, page, cachedPage),
                 )
             }
             vodPreferences.edit()
@@ -607,12 +659,14 @@ class AppModel internal constructor(application: Application, private val store:
                             sourceFilters = if (diskSwr.sourceFilters.isNotEmpty()) diskSwr.sourceFilters else it.sourceFilters,
                             pageNumber = diskSwr.page,
                             pageCount = diskSwr.pageCount,
+                            pageCountKnown = diskSwr.pageCountKnown,
+                            catalogPaginated = isCatalogPaginated(source, category),
                             catalogNextPage = diskSwr.page + 1,
-                            catalogHasMore = diskSwr.page < diskSwr.pageCount && diskSwr.media.isNotEmpty(),
+                            catalogHasMore = computeCatalogHasMore(source, category, diskSwr.page, diskSwr),
                         )
                     }
                     val freshDynamicDisk = timedRuntimeDisk != null &&
-                        (System.currentTimeMillis() - timedRuntimeDisk.savedAt) in 0..300_000L &&
+                        (System.currentTimeMillis() - timedRuntimeDisk.savedAt) in 0..600_000L &&
                         diskSwr.media.isNotEmpty() &&
                         (category.isBlank() || diskSwr.categories.isNotEmpty() || resolvedCategories.isNotEmpty())
                     if (freshDynamicDisk) {
@@ -636,10 +690,13 @@ class AppModel internal constructor(application: Application, private val store:
                 var targetCategory = if (removedCategory) "" else if (source.kind in listOf(0, 1)) cmsCategoryTarget(declaredCategories, category) else category
                 val menus = home?.sourceFilters ?: if (resolvedFilters.isNotEmpty()) resolvedFilters else diskFilters
                 val valid = if (removedCategory) emptyMap() else chosen.filter { (key, value) -> menus[targetCategory].orEmpty().any { it.key == key && it.options.any { option -> option.value == value } } }
-                fun AppState.withFirstPage(first: CatalogPage) = copy(items = first.media, pageNumber = first.page, pageCount = first.pageCount,
-                    catalogNextPage = page + 1, catalogHasMore = source.kind != -1 && page < first.pageCount && first.media.isNotEmpty())
+                fun AppState.withFirstPage(first: CatalogPage, effectiveCategory: String = targetCategory) = copy(
+                    items = first.media, pageNumber = first.page, pageCount = first.pageCount,
+                    pageCountKnown = first.pageCountKnown, catalogPaginated = isCatalogPaginated(source, effectiveCategory),
+                    catalogNextPage = page + 1, catalogHasMore = computeCatalogHasMore(source, effectiveCategory, page, first))
                 var earlyBatch: Job? = null
                 var result = if (removedCategory) home!! else repository.page(source, targetCategory, page, filters = valid,
+                    bypassLiveCache = refresh,
                     onRowsBeforeCategories = { available ->
                         if (generation == token) {
                             mutable.update { it.withFirstPage(available) }
@@ -704,7 +761,7 @@ class AppModel internal constructor(application: Application, private val store:
                     val emptyDynamicRefresh = source.kind == 3 && result.media.isEmpty() && result.categories.isEmpty()
                     val keepCachedOnEmpty = emptyDynamicRefresh && diskSwr != null && diskSwr.media.isNotEmpty()
                     if (keepCachedOnEmpty) {
-                        message("此来源当前响应为空（上游节点波动），已保留上次缓存")
+                        // 上游瞬时波动空响时静默保留上次缓存，不弹冗余提示窗打扰浏览。
                     } else {
                         mutable.update {
                             val epgChanged = source.kind == -1 && it.epgUrl != result.epgUrl
@@ -717,7 +774,7 @@ class AppModel internal constructor(application: Application, private val store:
                                 epgLastAttempt = if (epgChanged) 0 else it.epgLastAttempt,
                                 epgMessage = if (epgChanged) (if (result.epgUrl.isBlank()) "未配置节目单" else "正在读取节目单…") else it.epgMessage) }
                         if (emptyDynamicRefresh) {
-                            message("此来源当前未返回数据（上游站点波动或已更换域名），可稍后重试或切换其他子源")
+                            message("此来源当前未返回数据，可稍后重试或切换其他子源")
                         }
                     }
                     if (source.kind != -1) vodPreferences.edit()
@@ -734,8 +791,10 @@ class AppModel internal constructor(application: Application, private val store:
                                 appendCatalogBatch(source, targetCategory, valid, token, initialTarget, pagesAlreadyLoaded = 1, maxPages = CatalogBatch.INITIAL_MAX_PAGES)
                         }
                     }
-                    if (source.kind == -1 && result.epgUrl.isNotBlank()) loadEpg(result.epgUrl, token)
-                    if (result.notice.isNotBlank()) message(result.notice)
+                    if (source.kind == -1 && result.epgUrl.isNotBlank()) {
+                        viewModelScope.launch { runCatching { loadEpg(result.epgUrl, token) } }
+                    }
+                    // 不再弹出「配置分类名称未匹配…」等非致命目录 notice 浮窗，避免每切一个子源都弹提示干扰操作。
                     if (removedCategory) message("原分类已不可用，已回到来源首页")
                     if (refresh && source.kind == -1) {
                         val local = source.origin.startsWith("file://", true) || source.origin.startsWith("content://", true)
@@ -758,15 +817,19 @@ class AppModel internal constructor(application: Application, private val store:
         val current = mutable.value
         if (current.page != "影视" || current.detail != null || current.busy || current.catalogLoadingMore || !current.catalogHasMore) return
         val source = current.sources.firstOrNull { it.id == current.selectedSource && it.enabled && it.configDigest == current.selectedSourceDigest && it.origin in current.enabledRepositoryOrigins } ?: return
-        val target = current.items.size + CatalogBatch.initialTarget(current.catalogColumns)
-        runRequest { token -> appendCatalogBatch(source, current.category, current.selectedFilters, token, target, maxPages = 3) }
+        val isDynamic = source.kind == 3
+        val target = if (isDynamic) current.items.size + 1 else current.items.size + CatalogBatch.initialTarget(current.catalogColumns)
+        val budget = if (isDynamic) 1 else 2
+        // 续页静默拉取不置全屏 busy=true，动态源每次只按需加载 1 页避免触发秒播站频率限制或阻塞切分类。
+        runRequest(showBusy = false) { token -> appendCatalogBatch(source, current.category, current.selectedFilters, token, target, maxPages = budget) }
     }
     private suspend fun appendCatalogBatch(source: Source, category: String, filters: Map<String, String>, token: Long, target: Int, pagesAlreadyLoaded: Int = 0, maxPages: Int = CatalogBatch.MAX_PAGES) {
         if (generation != token) return
         mutable.update { it.copy(catalogLoadingMore = true, catalogAppendError = "") }
         try {
             val current = mutable.value
-            CatalogBatch.append(CatalogBatch.Progress(current.items, current.catalogNextPage, current.pageCount, current.catalogHasMore),
+            CatalogBatch.append(CatalogBatch.Progress(current.items, current.catalogNextPage, current.pageCount, current.catalogHasMore,
+                pageCountKnown = current.pageCountKnown, loadedPages = current.pageNumber),
                 target = { if (pagesAlreadyLoaded > 0) target else target },
                 pageBudget = (maxPages - pagesAlreadyLoaded).coerceAtLeast(1),
                 load = { requested ->
@@ -780,7 +843,8 @@ class AppModel internal constructor(application: Application, private val store:
                         }
                 }, publish = { progress ->
                     check(generation == token) { "目录请求已变化" }
-                    mutable.update { it.copy(items = progress.items, pageNumber = progress.nextPage - 1, pageCount = progress.pageCount,
+                    mutable.update { it.copy(items = progress.items, pageNumber = progress.loadedPages, pageCount = progress.pageCount,
+                        pageCountKnown = progress.pageCountKnown,
                         catalogNextPage = progress.nextPage, catalogHasMore = progress.hasMore,
                         catalogAppendError = if (progress.repeated) "来源重复返回相同内容，已停止自动翻页" else "") }
                 })
@@ -841,7 +905,84 @@ class AppModel internal constructor(application: Application, private val store:
         if (current.epgFetchedAt > 0 && now - current.epgFetchedAt > EpgCache.MAX_STALE_MS) mutable.update { it.copy(epg = null, epgFetchedAt = 0) }
         runRequest { token -> loadEpg(current.epgUrl, token, force = true) }
     }
+    fun openPanConfigCenter(
+        source: Source? = null,
+        initialProvider: String = "quark",
+        autoStartQr: Boolean = false,
+        fallbackWebUrl: String = "",
+    ) {
+        val target = source ?: findPanConfigSource(mutable.value.sources, preferredOrigin = mutable.value.activeRepository.orEmpty())
+        if (target == null) {
+            message("当前仓库未找到已批准的网盘配置中心，请先在「来源」页启用配置中心")
+            return
+        }
+        mutable.update {
+            it.copy(
+                panConfigPrompt = PanConfigRequest(
+                    source = target,
+                    initialProvider = initialProvider,
+                    autoStartQr = autoStartQr,
+                    fallbackWebUrl = fallbackWebUrl,
+                )
+            )
+        }
+    }
+
+    fun closePanConfigCenter(loggedInChanged: Boolean = false) {
+        mutable.update { it.copy(panConfigPrompt = null) }
+        if (loggedInChanged) {
+            val current = mutable.value
+            val selected = current.sources.firstOrNull { it.id == current.selectedSource }
+            if (selected != null && isPanConfigSource(selected)) {
+                browse(selected, category = current.category, page = 1, refresh = true)
+            }
+        }
+    }
+
+    fun closeActionQr() {
+        mutable.update { it.copy(actionQrDialog = null) }
+    }
+
     fun detail(media: Media, catalogIndex: Int? = null) {
+        if (media.sourceId != "local") {
+            val source = mutable.value.sources.find { it.id == media.sourceId }
+            if (source != null && source.kind == 3 && isPanConfigSource(source) && media.domain != "live") {
+                val categoryName = mutable.value.categories.firstOrNull { it.id == mutable.value.category }?.name.orEmpty()
+                val provider = inferInitialPanProvider(media.title, categoryName)
+                val autoQr = provider != PAN_TAB_PROXY && provider != PAN_TAB_WEB && shouldAutoStartPanQr(media.title)
+                val fallbackUrl = extractLocalConfigUrl(media.remark) ?: extractLocalConfigUrl(media.summary) ?: ""
+                openPanConfigCenter(
+                    source = source,
+                    initialProvider = provider,
+                    autoStartQr = autoQr,
+                    fallbackWebUrl = fallbackUrl,
+                )
+                return
+            }
+            if (source != null && source.kind == 3 && media.vodTag.equals("action", ignoreCase = true)) {
+                runDetailRequest { token ->
+                    val raw = repository.action(source, media.remoteId)
+                    if (detailGeneration != token) return@runDetailRequest
+                    val outcome = parseSpiderActionOutcome(raw, fallbackTitle = media.title)
+                    when {
+                        outcome.openPanConfig -> openPanConfigCenter(
+                            source = if (isPanConfigSource(source)) source else null,
+                            initialProvider = inferInitialPanProvider(media.title),
+                            fallbackWebUrl = outcome.configUrl.orEmpty(),
+                        )
+                        outcome.qrText.isNotBlank() -> mutable.update {
+                            it.copy(actionQrDialog = (outcome.qrTitle.ifBlank { media.title }) to outcome.qrText)
+                        }
+                        outcome.configUrl != null -> mutable.update {
+                            it.copy(actionQrDialog = media.title to outcome.configUrl)
+                        }
+                        outcome.message.isNotBlank() -> message(outcome.message)
+                        else -> message("已执行「${media.title}」")
+                    }
+                }
+                return
+            }
+        }
         mutable.update {
             val index = it.items.indexOfFirst { row -> row.id == media.id }
             // Route to the detail shell immediately; authoritative metadata replaces this
@@ -938,21 +1079,28 @@ class AppModel internal constructor(application: Application, private val store:
     }
     fun search(query: String, preferredOrigin: String = "", completionPrefix: String = "") {
         if (query.isBlank()) return message("请输入搜索词")
-        val rawTargets = mutable.value.contentSources.filter { it.enabled && it.supported && it.searchable }
-        if (rawTargets.isEmpty()) return message("没有已启用且支持搜索的影视来源")
-        val targets = if (preferredOrigin.isBlank()) rawTargets else rawTargets.sortedBy { if (it.origin == preferredOrigin) 0 else 1 }
+        val prefs = PlaybackPreferences(getApplication())
+        val disabledIds = SearchEnhancements.parseDisabledSourceIds(prefs[PlaybackPreferences.disabledSearchSourceIds])
+        val allSearchable = mutable.value.contentSources.filter { it.enabled && it.supported && it.searchable }
+        if (allSearchable.isEmpty()) return message("没有已启用且支持搜索的影视来源")
+        val rawTargets = SearchEnhancements.filterEnabledSearchSources(allSearchable, disabledIds)
+        if (rawTargets.isEmpty()) return message("所有搜索源均已被屏蔽，请点击「搜索源」重新勾选")
+        val targets = SourceSearchScheduler.prioritize(rawTargets, preferredOrigin = preferredOrigin)
+        val concurrency = prefs[PlaybackPreferences.searchConcurrency].coerceIn(2, 12)
         mutable.update { it.copy(searchText = query, items = emptyList(), catalogAnchor = "", catalogAnchorIndex = -1, searchStatuses = targets.map { source -> SearchSourceStatus(source.id, source.name) }) }
         runRequest { token ->
             withContext(Dispatchers.IO) { store.rememberSearch(query) }
-            val semaphore = kotlinx.coroutines.sync.Semaphore(3)
+            val semaphore = kotlinx.coroutines.sync.Semaphore(concurrency)
             val collector = SearchResultCollector()
             val publication = Mutex()
             val failed = java.util.concurrent.atomic.AtomicInteger(0)
             coroutineScope {
                 targets.map { source -> launch {
                     semaphore.acquire()
+                    val startedAt = android.os.SystemClock.elapsedRealtime()
                     try {
-                        val result = withTimeout(30_000) { repository.page(source, query = query) }
+                        val result = withTimeout(10_000) { repository.page(source, query = query) }
+                        SourceSearchScheduler.recordSuccess(source.id, android.os.SystemClock.elapsedRealtime() - startedAt)
                         publication.withLock {
                             val items = withContext(Dispatchers.Default) { collector.append(result.media) }
                             if (generation == token) mutable.update { state -> state.copy(
@@ -961,11 +1109,13 @@ class AppModel internal constructor(application: Application, private val store:
                         }
                     } catch (e: TimeoutCancellationException) {
                         coroutineContext.ensureActive()
+                        SourceSearchScheduler.recordFailure(source.id)
                         failed.incrementAndGet()
                         if (generation == token) mutable.update { state -> state.copy(searchStatuses = state.searchStatuses.map { row ->
-                            if (row.sourceId == source.id) row.copy(state = "failed", error = "来源搜索超时") else row }) }
+                            if (row.sourceId == source.id) row.copy(state = "failed", error = "来源搜索超时(10s)") else row }) }
                     } catch (e: CancellationException) { throw e }
                     catch (e: Exception) {
+                        SourceSearchScheduler.recordFailure(source.id)
                         failed.incrementAndGet()
                         if (generation == token) mutable.update { state -> state.copy(searchStatuses = state.searchStatuses.map { row ->
                             if (row.sourceId == source.id) row.copy(state = "failed", error = e.message?.substringBefore("http")?.take(80)?.ifBlank { "请求失败" } ?: "请求失败") else row }) }
@@ -974,7 +1124,7 @@ class AppModel internal constructor(application: Application, private val store:
                 } }.joinAll()
             }
             if (generation == token) {
-                val summary = "搜索完成：${mutable.value.items.size} 项，${failed.get()} 个来源失败"
+                val summary = "搜索完成：${mutable.value.items.size} 项（${concurrency} 线程），${failed.get()} 个来源失败"
                 message(if (completionPrefix.isNotBlank()) "$completionPrefix · $summary" else summary)
             }
             refreshPersonal()
@@ -1662,6 +1812,7 @@ class AppModel internal constructor(application: Application, private val store:
                         }
                     }
                     committed = store.commitImport(preview, pending.second, pending.third)
+                    NetworkRulesStore.updateOrigin(preview.origin, preview.networkRules)
                     repositoryPreferences.edit().putString("origin", preview.origin)
                         .putStringSet("enabled_origins", enabledAfterImport).commit()
                     if (autoPrepareRuntimes) {
@@ -1748,6 +1899,7 @@ class AppModel internal constructor(application: Application, private val store:
                     if (mutable.value.activeRepository == plan.snapshot.origin) mutable.update { it.copy(
                         selectedSource = "", selectedSourceDigest = "", detail = null, items = emptyList(), categories = emptyList(), category = "",
                         sourceFilters = emptyMap(), selectedFilters = emptyMap(), searchStatuses = emptyList(), pageNumber = 1, pageCount = 1,
+                        pageCountKnown = true, catalogPaginated = true,
                         catalogAnchor = "", catalogAnchorIndex = -1, catalogAnchorSource = "", catalogAnchorGroupIndex = -1,
                         epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "") }
                     mutable.update { it.copy(revisionRestore = null, revisionHistory = null) }; refresh()
@@ -1763,7 +1915,11 @@ class AppModel internal constructor(application: Application, private val store:
             var nextOrigin: String? = null
             var cleanupFailed = false
             try {
-                withContext(Dispatchers.IO) { removed = store.deleteRepository(preview); nextOrigin = store.preferredRepository() }
+                withContext(Dispatchers.IO) {
+                    removed = store.deleteRepository(preview)
+                    NetworkRulesStore.removeOrigin(preview.origin)
+                    nextOrigin = store.preferredRepository()
+                }
             } finally {
                 if (removed != null) withContext(NonCancellable) {
                     // Commit may finish just before cancellation: revoke sessions and complete the visible transition regardless.
@@ -1783,7 +1939,7 @@ class AppModel internal constructor(application: Application, private val store:
                         mutable.update { it.copy(activeRepository = nextManagementOrigin, enabledRepositories = enabledAfterDelete, selectedSource = "", selectedSourceDigest = "", detail = null,
                             items = emptyList(), categories = emptyList(), category = "", sourceFilters = emptyMap(), selectedFilters = emptyMap(),
                             searchStatuses = emptyList(), catalogAnchor = "", catalogAnchorIndex = -1, catalogAnchorSource = "", catalogAnchorGroupIndex = -1,
-                            pageNumber = 1, pageCount = 1, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "") }
+                            pageNumber = 1, pageCount = 1, pageCountKnown = true, catalogPaginated = true, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "") }
                     } else mutable.update { it.copy(enabledRepositories = enabledAfterDelete) }
                     mutable.update { it.copy(repositoryDeletion = null) }; refresh()
                 }
@@ -1930,7 +2086,7 @@ class AppModel internal constructor(application: Application, private val store:
         vodRestoreRequest = viewModelScope.launch {
             val source = withContext(Dispatchers.IO) { store.source(saved.source.id) }
             vodRestoreRequest = null
-            if (token != generation || mutable.value.page != "影视" || mutable.value.selectedSource.isNotBlank()) return@launch
+            if (token != generation || mutable.value.page != "影视" || mutable.value.selectedSource != saved.source.id) return@launch
             val currentSaved = catalogPageCache.browseSnapshot(saved.route, saved.origins)
                 ?: runtimeSessionCache.browseSnapshot(saved.route, saved.origins)
             if (currentSaved !== saved) {
@@ -1954,7 +2110,9 @@ class AppModel internal constructor(application: Application, private val store:
             mutable.update { it.copy(selectedSource = source.id, selectedSourceDigest = source.configDigest,
                 category = saved.category, selectedFilters = saved.filters, categories = saved.page.categories,
                 sourceFilters = saved.page.sourceFilters, items = saved.page.media, pageNumber = saved.page.page,
-                pageCount = saved.page.pageCount, catalogNextPage = saved.nextPage, catalogHasMore = saved.hasMore,
+                pageCount = saved.page.pageCount, pageCountKnown = saved.page.pageCountKnown,
+                catalogPaginated = isCatalogPaginated(source, saved.category),
+                catalogNextPage = saved.nextPage, catalogHasMore = saved.hasMore,
                 catalogRoute = saved.route, catalogAnchor = saved.anchor, catalogAnchorIndex = saved.anchorIndex,
                 catalogAppendError = "", catalogLoadingMore = false, catalogRestoring = false) }
         }

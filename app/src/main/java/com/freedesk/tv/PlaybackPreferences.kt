@@ -35,11 +35,52 @@ internal class PlaybackPreferences(context: Context) {
             Key(file, name, { it.getInt(name, default) }) { editor, value -> editor.putInt(name, value) }
         private fun language(name: String) =
             Key("playback", name, { it.getString(name, "").orEmpty() }) { editor, value -> editor.putString(name, value) }
+        private fun text(name: String, default: String, file: String = "playback") =
+            Key(file, name, { it.getString(name, default) ?: default }) { editor, value -> editor.putString(name, value) }
 
         val autoNext = boolean("autoNext", true)
         val compatibilityOutput = boolean("compatibilityOutput", false)
         val seekStep = number("seekStepSeconds", 10)
-        val hideSeconds = number("controlsHideSeconds", 5)
+        val hideSeconds = number("controlsHideSeconds", 6)
+        val aspectMode = text("aspectMode", "FIT")
+        val bufferPreset = text("bufferPreset", "BALANCED")
+        val multiThreadRange = boolean("multiThreadRange", true)
+        /** 控条隐藏后右上角「网速 + 时间」极简微 HUD：默认关闭，保持纯净观影与静置 0 帧。 */
+        val showSpeedHudWhenHidden = boolean("showSpeedHudWhenHidden", false)
+        /** 控条隐藏后底边 4dp「迷你进度条」：默认关闭，保持纯净观影与静置 0 帧。 */
+        val showMiniProgressWhenHidden = boolean("showMiniProgressWhenHidden", false)
+        /** 弹幕总开关：默认关闭，按需开启。 */
+        val danmakuEnabled = boolean("danmakuEnabled", false)
+        /** 弹幕显示区域：TOP_QUARTER / TOP_HALF / FULL */
+        val danmakuArea = text("danmakuArea", "TOP_QUARTER")
+        /** 弹幕不透明度百分比：50 / 75 / 90 / 100 */
+        val danmakuAlpha = number("danmakuAlpha", 75)
+        /** 弹幕字号 sp：20 / 24 / 28 */
+        val danmakuFontSize = number("danmakuFontSize", 24)
+        /** 弹幕滚动速度（百分数）：80 / 100 / 125 */
+        val danmakuSpeedPct = number("danmakuSpeedPct", 100)
+        /** 屏蔽底部/彩色弹幕 */
+        val danmakuFilterSpecial = boolean("danmakuFilterSpecial", false)
+        /** 音画同步偏移（毫秒）：-2000 .. +2000，步进 50ms */
+        val audioOffsetMs = number("audioOffsetMs", 0)
+        /** 音频解码策略：AUTO（硬解+FFmpeg） / FFMPEG_PREFER（音频软解优先） */
+        val audioDecoderMode = text("audioDecoderMode", "AUTO")
+        /** HDR / 杜比视界色彩策略：AUTO（自动匹配） / FORCE_SDR（HDR/DV→SDR 校正） / PASSTHROUGH（原始直通） */
+        val hdrColorMode = text("hdrColorMode", "AUTO")
+        /** 外挂字幕外观预设：OUTLINE（白字描边） / BOX（柔和黑底框） / CINEMA_GOLD（暖黄影院字） */
+        val subtitleStylePreset = text("subtitleStylePreset", "BOX", "subtitle")
+        /** 局域网 udpxy 组播代理地址（如 http://192.168.1.1:4022） */
+        val udpxyUrl = text("udpxyUrl", "")
+        /** 多源搜索并发线程数：默认 8（可选 4 / 8 / 12）。 */
+        val searchConcurrency = number("searchConcurrency", 8)
+        /** 聚合搜索中用户主动屏蔽的来源 ID（逗号分隔），默认为空（全部已启用源均参与搜索）。 */
+        val disabledSearchSourceIds = text("disabledSearchSourceIds", "")
+        /** DLNA / UPnP 投屏接收端开关：默认关闭，开启后在局域网广播 Freedesk-TV 接收投屏。 */
+        val dlnaReceiverEnabled = boolean("dlnaReceiverEnabled", false)
+        /** 手机扫码远程助手开机自启：默认关闭；开启后启动 App 即在后台自动监听局域网远程连接（0% 空闲 CPU）。 */
+        val remoteAssistantAutoStart = boolean("remoteAssistantAutoStart", false)
+        /** 安全 DNS（DoH）总开关：默认开启。 */
+        val dohEnabled = boolean("dohEnabled", true)
         val subtitleSize = number("fontSizeSp", 27, "subtitle")
         val subtitleBottom = number("bottomInsetDp", 150, "subtitle")
         val audioLanguage = language("audioLanguage")
@@ -99,6 +140,8 @@ internal class PlaybackPreferences(context: Context) {
                 }
                 committed.value++
                 if (key === autoNext) committedAutoNext.value++
+                if (key === dohEnabled && next is Boolean) NetworkRulesStore.setDohEnabled(next)
+                if (key === audioOffsetMs && next is Int) AudioSyncController.setOffsetMs(next)
             }
         }, executor)
 }

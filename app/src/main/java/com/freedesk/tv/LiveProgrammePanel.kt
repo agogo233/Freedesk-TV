@@ -33,12 +33,13 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 
 @Composable internal fun ProgrammeDetailsDialog(programme: Programme, now: Long, booked: Boolean, busy: Boolean, message: String,
-    canBook: Boolean, close: () -> Unit, toggleBooking: () -> Unit) {
+    canBook: Boolean, close: () -> Unit, catchupUrl: String? = null, onPlayCatchup: (() -> Unit)? = null, toggleBooking: () -> Unit) {
     val closeFocus = remember { FocusRequester() }; val bodyFocus = remember { FocusRequester() }
     val scroll = rememberScrollState(); val scope = rememberCoroutineScope(); val density = LocalDensity.current
     TvDialog({ if (!busy) close() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(Modifier.fillMaxWidth(0.8f).widthIn(max = 720.dp).fillMaxHeight(0.9f).background(Raised).padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            TvGlassDialogSurface(Modifier.fillMaxWidth(0.8f).widthIn(max = 720.dp).fillMaxHeight(0.9f)) {
+            Column(Modifier.fillMaxSize().padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("节目详情", fontSize = 25.sp, color = Ink)
                 Column(Modifier.weight(1f).fillMaxWidth().focusRequester(bodyFocus).onPreviewKeyEvent { event ->
                     if (event.key !in listOf(Key.DirectionUp, Key.DirectionDown)) false else {
@@ -52,15 +53,23 @@ import java.time.format.DateTimeFormatter
                     Text(programmeTime(programme.start, showOffset = true) + if (programme.end > programme.start) " — ${programmeTime(programme.end, showOffset = true)}" else " · 结束时间未知", color = Muted)
                     Text("时区：${ZoneId.systemDefault().id}", color = Muted)
                     Text(programme.description.ifBlank { "暂无节目简介" }, color = Ink)
-                    Text(if (programme.start > now) "节目尚未开始" else "来源未提供此节目的回看地址", color = Muted)
+                    Text(when {
+                        programme.start > now -> "节目尚未开始"
+                        !catchupUrl.isNullOrBlank() -> "此历史节目支持 EPG 回看点播"
+                        else -> "来源未提供此节目的回看地址"
+                    }, color = if (!catchupUrl.isNullOrBlank()) Amber else Muted)
                     Text("系统可能延迟提醒；不自动切台或唤醒屏幕。", color = Muted)
                 }
                 if (busy || message.isNotBlank()) Text(if (busy) "正在保存…" else message, color = Amber, maxLines = 2)
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    if (!catchupUrl.isNullOrBlank() && onPlayCatchup != null) {
+                        TvAction("▶ 立即回看", primary = true) { if (!busy) onPlayCatchup() }
+                    }
                     if (canBook && programme.start > now) TvAction(if (booked) "取消预约" else "预约提醒") { if (!busy) toggleBooking() }
                     TvAction("关闭", Modifier.focusRequester(closeFocus)) { if (!busy) close() }
                     TvAction("阅读详情") { bodyFocus.requestFocus() }
                 }
+            }
             }
         }
         LaunchedEffect(Unit) { withFrameNanos { }; closeFocus.requestFocus() }
@@ -69,7 +78,8 @@ import java.time.format.DateTimeFormatter
 
 @Composable internal fun LiveProgrammePanel(media: Media?, close: () -> Unit, requestNotifications: () -> Unit,
     initialUrl: String = "", initialGuide: EpgGuide? = null, inPlayer: Boolean = false,
-    initialProgrammeIndex: ProgrammeCalendarIndex? = null) {
+    initialProgrammeIndex: ProgrammeCalendarIndex? = null,
+    onPlayCatchup: ((Programme, String) -> Unit)? = null) {
     val context = LocalContext.current; val app = context.applicationContext as FreedeskApplication
     val scope = rememberCoroutineScope(); val inputMode = LocalInputModeManager.current.inputMode
     val cache = remember { app.epgCache }
@@ -110,7 +120,12 @@ import java.time.format.DateTimeFormatter
             require(matchesSource(expected, current)) { "来源已变化，请返回频道列表" }
             if (retry == 0 && initialGuide != null && url.isNotBlank()) return@LaunchedEffect
             if (url.isBlank()) {
-                val discovered = withTimeout(20_000) { CatalogRepository(context).page(requireNotNull(expected)).epgUrl }
+                val cachedPage = LiveCatalogCache.peek(requireNotNull(expected))
+                val discovered = if (cachedPage != null && cachedPage.epgUrl.isNotBlank()) {
+                    cachedPage.epgUrl
+                } else {
+                    withTimeout(20_000) { CatalogRepository(context).page(requireNotNull(expected)).epgUrl }
+                }
                 require(valid(expected)); url = discovered
             }
             if (url.isBlank()) { message = "未配置节目单，可在直播频道页设置XMLTV地址"; return@LaunchedEffect }
@@ -118,8 +133,7 @@ import java.time.format.DateTimeFormatter
             require(valid(expected))
             if (cached != null && guide == null) { guide = cached.guide; message = "节目单缓存 · ${programmeTime(cached.fetchedAt)}" }
             if (retry == 0 && cached != null && EpgCache.fresh(cached.fetchedAt, System.currentTimeMillis())) return@LaunchedEffect
-            val bytes = CatalogRepository(context).fetchBytes(url, EpgParser.MAX_BYTES)
-            val loaded = withContext(Dispatchers.Default) { ParsedEpg.parse(bytes) }
+            val loaded = CatalogRepository(context).fetchEpg(url)
             require(valid(expected))
             val saved = withContext(Dispatchers.IO) { runCatching { cache.write(url, loaded) }.isSuccess }
             require(valid(expected)); guide = loaded.guide; message = "节目单已更新" + if (saved) "" else " · 缓存保存失败"
@@ -165,8 +179,30 @@ import java.time.format.DateTimeFormatter
         }
     }
     val programme = details
-    if (programme != null) ProgrammeDetailsDialog(programme, now, media?.let { m -> reminders.any { it.id == ProgrammeReminder.id(m, programme) && it.status == "pending" } } == true,
-        busy, bookingMessage, media != null, { if (!busy) details = null }, { changeBooking(programme) })
+    if (programme != null) {
+        val liveUrl = media?.lines?.firstOrNull()?.episodes?.firstOrNull()?.url.orEmpty()
+        val catchupSpec = media?.let { LiveCatchupAndProtocol.CatchupSpec(it.catchup, it.catchupSource, it.catchupDays) }
+        val catchupUrl = if (programme.start < now && !programme.current(now) && catchupSpec != null && onPlayCatchup != null) {
+            LiveCatchupAndProtocol.buildCatchupUrl(liveUrl, catchupSpec, programme.start, programme.end)
+        } else null
+        ProgrammeDetailsDialog(
+            programme = programme,
+            now = now,
+            booked = media?.let { m -> reminders.any { it.id == ProgrammeReminder.id(m, programme) && it.status == "pending" } } == true,
+            busy = busy,
+            message = bookingMessage,
+            canBook = media != null,
+            catchupUrl = catchupUrl,
+            onPlayCatchup = if (!catchupUrl.isNullOrBlank() && onPlayCatchup != null) {
+                {
+                    details = null
+                    onPlayCatchup(programme, catchupUrl)
+                }
+            } else null,
+            close = { if (!busy) details = null },
+            toggleBooking = { changeBooking(programme) },
+        )
+    }
     else LiveSidePanel(media?.title.orEmpty(), inPlayer, { if (!busy) close() }, .45f) {
         val display = LocalTvDisplay.current
         Column(Modifier.fillMaxSize().onPreviewKeyEvent {
@@ -222,8 +258,11 @@ import java.time.format.DateTimeFormatter
                 itemsIndexed(shown, key = { _, row -> stableId(row.channel, row.start.toString(), row.end.toString(), row.title, row.description) }) { index, row ->
                     val booked = media?.let { m -> reminders.any { it.id == ProgrammeReminder.id(m, row) && it.status == "pending" } } == true
                     val current = row.current(now)
+                    val catchupSpec = media?.let { LiveCatchupAndProtocol.CatchupSpec(it.catchup, it.catchupSource, it.catchupDays) }
+                    val canCatchup = !current && row.start < now && onPlayCatchup != null && catchupSpec?.supported == true
                     val status = when {
                         current -> "正在播"
+                        canCatchup -> "▶ 回看"
                         booked -> "已预约"
                         row == next -> "接下来"
                         else -> ""

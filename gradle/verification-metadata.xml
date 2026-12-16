@@ -3416,5 +3416,54 @@
             <sha256 value="aa97c53f034c7ffed41975b2c37b82b02b23b3cd28be61a1281edd29014bbcc4" origin="Verified against official repository for optional profile probe"/>
          </artifact>
       </component>
+      <component group="io.github.anilbeesetti" name="nextlib-media3ext" version="1.11.1-0.19.0">
+         <artifact name="nextlib-media3ext-1.11.1-0.19.0.aar">
+            <sha256 value="f397df4e6383ff282f9037a91c981f89c10e015c82a76ff9f3b524373add1dd7" origin="Verified against Maven Central publisher checksum"/>
+         </artifact>
+         <artifact name="nextlib-media3ext-1.11.1-0.19.0.module">
+            <sha256 value="9796164e9227b07df82331ec1aebda9e917e28ec3ce3538437bb500cbe0250fa" origin="Verified against Maven Central publisher checksum"/>
+         </artifact>
+         <artifact name="nextlib-media3ext-1.11.1-0.19.0.pom">
+            <sha256 value="8ccd6685c96cf7bbe07e842607abb4d5ff3f73cb518fa1001d2ac8787486377e" origin="Verified against Maven Central publisher checksum"/>
+         </artifact>
+      </component>
+      <component group="org.jellyfin.media3" name="media3-ffmpeg-decoder" version="1.9.0+1">
+         <artifact name="media3-ffmpeg-decoder-1.9.0+1.aar">
+            <sha256 value="dfc726c8bc9d9db02e15b160f886a03bdd6dd51e88ba2de89aa74caf5e8cd181" origin="Verified against Maven Central publisher checksum"/>
+         </artifact>
+         <artifact name="media3-ffmpeg-decoder-1.9.0+1.pom">
+            <sha256 value="b6e0da47b95716e304f34ed72be46068a3c6adef69a4e0901053045a682eedfd" origin="Verified against Maven Central publisher checksum"/>
+         </artifact>
+      </component>
+      <component group="androidx.media3" name="media3-datasource-rtmp" version="1.11.1">
+         <artifact name="media3-datasource-rtmp-1.11.1.aar">
+            <sha256 value="b2550e023869c36e48b6d81f26c36a219eef3926ab9cd64ea24ecb6a942c51da" origin="Verified against official Google Maven HTTPS artifact"/>
+         </artifact>
+         <artifact name="media3-datasource-rtmp-1.11.1.module">
+            <sha256 value="ffd4c0a97d3d27711b4530110084e176ea355eb30cd8e906d8a12e9211540006" origin="Verified against official Google Maven HTTPS artifact"/>
+         </artifact>
+         <artifact name="media3-datasource-rtmp-1.11.1.pom">
+            <sha256 value="85eb6d86ea4906e21776cb51137704d0a15ab547d577c8e6ce4c465f274e1399" origin="Verified against official Google Maven HTTPS artifact"/>
+         </artifact>
+      </component>
+      <component group="androidx.media3" name="media3-exoplayer-rtsp" version="1.11.1">
+         <artifact name="media3-exoplayer-rtsp-1.11.1.aar">
+            <sha256 value="d7585ab89e958041f803caf4cbd466077289eb7cd3a6d92ddc64f6a727872575" origin="Verified against official Google Maven HTTPS artifact"/>
+         </artifact>
+         <artifact name="media3-exoplayer-rtsp-1.11.1.module">
+            <sha256 value="ab561bdcb3957978c0e01d52f1e474658d8ebd344d9f8e61324d7c7af4054a2b" origin="Verified against official Google Maven HTTPS artifact"/>
+         </artifact>
+         <artifact name="media3-exoplayer-rtsp-1.11.1.pom">
+            <sha256 value="154c27a34904922fb51145711275ec50f8a8250fb7765165a69b814e66708e0d" origin="Verified against official Google Maven HTTPS artifact"/>
+         </artifact>
+      </component>
+      <component group="io.antmedia" name="rtmp-client" version="3.2.0">
+         <artifact name="rtmp-client-3.2.0.aar">
+            <sha256 value="f929f7ec4689d5481dcf609429b34ed3cc046afe9a118730f78b1d69478a7edb" origin="Verified against official Maven Central HTTPS artifact"/>
+         </artifact>
+         <artifact name="rtmp-client-3.2.0.pom">
+            <sha256 value="75282a7ac5c778815c84fb7207b717fddbf0620ecdab29cf25a121a79dc12547" origin="Verified against official Maven Central HTTPS artifact"/>
+         </artifact>
+      </component>
    </components>
 </verification-metadata>

@@ -84,8 +84,10 @@ object EpgParser {
         require(bytes.size <= MAX_BYTES) { "节目单下载超过 24 MB" }
         val data = if (bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte())
             GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytesBounded(MAX_BYTES) } else bytes
-        // Disable DTD processing; entity declarations are never needed for programme data.
-        require(!customEntity.containsMatchIn(data.toString(Charsets.UTF_8))) { "节目单不允许自定义实体" }
+        // Disable DTD processing; check only the header prologue (<=64KB) instead of allocating a 48MB full String.
+        val prologueLen = minOf(data.size, 64 * 1024)
+        val prologue = String(data, 0, prologueLen, Charsets.UTF_8)
+        require(!customEntity.containsMatchIn(prologue)) { "节目单不允许自定义实体" }
         val parser = Xml.newPullParser()
         parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
         parser.setInput(ByteArrayInputStream(data), null)
@@ -104,8 +106,8 @@ object EpgParser {
                 parser.depth == 1 -> { require(parser.name == "tv") { "不是 XMLTV 节目单" }; root = true }
                 parser.depth == 2 && parser.name == "channel" -> {
                     channel = parser.getAttributeValue(null, "id").orEmpty()
-                    require(names.size < 20_000 && channel.isNotBlank() && channel !in names) { "节目频道标识重复或超限" }
-                    names[channel] = linkedSetOf()
+                    require(channel.isNotBlank() && (channel in names || names.size < 20_000)) { "节目频道标识无效或超限" }
+                    if (channel !in names) names[channel] = linkedSetOf()
                 }
                 parser.depth == 3 && parser.name == "display-name" && channel.isNotBlank() -> names.getValue(channel).add(parser.nextText().trim())
                 parser.depth == 2 && parser.name == "programme" -> {

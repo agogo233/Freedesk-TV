@@ -30,6 +30,7 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.tv.material3.LocalContentColor
 import androidx.tv.material3.Text
 
 @Composable internal fun Modifier.dialogReadingFocus(focused: Boolean): Modifier =
@@ -45,6 +46,8 @@ import androidx.tv.material3.Text
 ) {
     val density = LocalDensity.current
     val originView = LocalView.current
+    val palette = LocalTvPalette.current
+    val effectiveDim = dimAmount ?: palette.dialogDimAmount
     val region = remember { FocusRequester() }
     var hasFocus by remember { mutableStateOf(false) }
     val dialogProperties = remember(properties, constrainToViewport) {
@@ -58,16 +61,17 @@ import androidx.tv.material3.Text
         )
     }
     Dialog(onDismissRequest, properties = dialogProperties) {
-        if (dimAmount != null) {
-            val window = (LocalView.current.parent as? DialogWindowProvider)?.window
-            SideEffect { window?.setDimAmount(dimAmount) }
-        }
+        val window = (LocalView.current.parent as? DialogWindowProvider)?.window
+        // constrainToViewport 使用 Compose 全屏暗幕，关闭 Window 层系统 dim 避免双倍全屏混合 Overdraw
+        SideEffect { window?.setDimAmount(if (constrainToViewport) 0f else effectiveDim) }
         CompositionLocalProvider(LocalDensity provides density) {
             val focusModifier = Modifier.focusRequester(region).onFocusChanged { hasFocus = it.hasFocus && !it.isFocused }.focusGroup()
             if (constrainToViewport) {
+                val scrimColor = if (palette.isDark) Color.Black.copy(alpha = 0.50f) else Color(0xFF0F172A).copy(alpha = 0.40f)
                 Box(
                     Modifier
                         .fillMaxSize()
+                        .background(scrimColor)
                         .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                         .then(focusModifier),
@@ -80,7 +84,7 @@ import androidx.tv.material3.Text
             val inputMode = LocalInputModeManager.current
             val activeWindow = LocalWindowInfo.current.isWindowFocused
             LaunchedEffect(activeWindow) { if (activeWindow) {
-                repeat(2) { withFrameNanos { } }
+                withFrameNanos { }
                 if (!hasFocus) { inputMode.requestInputMode(InputMode.Keyboard); withFrameNanos { }; manager.moveFocus(FocusDirection.Next) }
             } }
         }
@@ -91,30 +95,35 @@ import androidx.tv.material3.Text
 @Composable internal fun LiveSidePanel(channel: String, inPlayer: Boolean, close: () -> Unit, panelWidth: Float,
     content: @Composable ColumnScope.() -> Unit) {
     val display = LocalTvDisplay.current
+    val hostPalette = LocalTvPalette.current
+    val panelPalette = if (inPlayer && !hostPalette.isDark) TvThemeId.OBSIDIAN_AMBER.palette else hostPalette
     val panelFade = remember { Animatable(if (display.staticMotion) 1f else 0f) }
     LaunchedEffect(display.staticMotion) {
         if (display.staticMotion) panelFade.snapTo(1f) else panelFade.animateTo(1f, tween(120))
     }
     TvDialog(close, DialogProperties(usePlatformDefaultWidth = false), dimAmount = if (inPlayer) .12f else null, constrainToViewport = false) {
-        BoxWithConstraints(Modifier.fillMaxSize()) {
-            val compact = display.largeText || maxWidth < 760.dp
-            val width = if (compact) .78f else panelWidth
-            val insets = display.controlInsets(maxWidth.value, maxHeight.value)
-            val xInset = insets.horizontal.dp
-            val yInset = insets.vertical.dp
-            if (inPlayer && !compact && channel.isNotBlank()) {
-                Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(1f - width)
-                    .padding(start = xInset, bottom = yInset)) {
-                    Column(Modifier.background(Back.copy(alpha = .76f), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
-                        Text(channel, color = Ink, fontSize = 24.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        Text("直播", color = Amber, fontSize = 14.sp)
+        CompositionLocalProvider(LocalTvPalette provides panelPalette, LocalContentColor provides panelPalette.text) {
+            BoxWithConstraints(Modifier.fillMaxSize()) {
+                val compact = display.largeText || maxWidth < 760.dp
+                val width = if (compact) .78f else panelWidth
+                val insets = display.controlInsets(maxWidth.value, maxHeight.value)
+                val xInset = insets.horizontal.dp
+                val yInset = insets.vertical.dp
+                if (inPlayer && !compact && channel.isNotBlank()) {
+                    Box(Modifier.align(Alignment.BottomStart).fillMaxWidth(1f - width)
+                        .padding(start = xInset, bottom = yInset)) {
+                        Column(Modifier.background(Back.copy(alpha = .76f), RoundedCornerShape(8.dp)).padding(horizontal = 12.dp, vertical = 8.dp)) {
+                            Text(channel, color = Ink, fontSize = 24.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text("直播", color = Amber, fontSize = 14.sp)
+                        }
                     }
                 }
+                Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(width).fillMaxHeight().graphicsLayer { alpha = panelFade.value }
+                    .background(if (display.lowPower) androidx.compose.ui.graphics.SolidColor(panelPalette.surface) else panelPalette.drawerCardBrush, TvDrawerShape)
+                    .border(1.2.dp, if (display.lowPower) androidx.compose.ui.graphics.SolidColor(panelPalette.subtleOutline) else panelPalette.subtleRimBrush, TvDrawerShape)
+                    .padding(start = 18.dp, end = xInset, top = yInset, bottom = yInset),
+                    verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
             }
-            Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(width).fillMaxHeight().graphicsLayer { alpha = panelFade.value }
-                .background(Surface, RoundedCornerShape(topStart = 16.dp, bottomStart = 16.dp))
-                .padding(start = 16.dp, end = xInset, top = yInset, bottom = yInset),
-                verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
         }
     }
 }
@@ -139,12 +148,14 @@ import androidx.tv.material3.Text
         }
     }
     TvDialog(::dismiss, DialogProperties(usePlatformDefaultWidth = false), constrainToViewport = false) {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .45f))
-            .pointerInput(onDismissRequest) { detectTapGestures { dismiss() } }
-            .tvControlPadding(display)) {
-            Box(Modifier.align(Alignment.CenterEnd).widthIn(max = 680.dp).fillMaxHeight()
-                .graphicsLayer { translationX = (1 - progress.value) * 24.dp.toPx(); alpha = .9f + .1f * progress.value }
-                .pointerInput(Unit) { detectTapGestures { } }) { content() }
+        PlayerCinemaOverlay {
+            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .48f))
+                .pointerInput(onDismissRequest) { detectTapGestures { dismiss() } }
+                .tvControlPadding(display)) {
+                Box(Modifier.align(Alignment.CenterEnd).widthIn(min = 380.dp, max = 560.dp).fillMaxHeight()
+                    .graphicsLayer { translationX = (1 - progress.value) * 24.dp.toPx(); alpha = .9f + .1f * progress.value }
+                    .pointerInput(Unit) { detectTapGestures { } }) { content() }
+            }
         }
     }
 }

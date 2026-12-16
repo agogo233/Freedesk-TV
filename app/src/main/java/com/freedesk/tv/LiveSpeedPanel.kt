@@ -7,9 +7,11 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
@@ -19,6 +21,7 @@ import androidx.compose.ui.platform.LocalWindowInfo
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -99,11 +102,15 @@ import kotlinx.coroutines.*
                     status != null && status.declaredHeight > 0 -> "标称 ${status.declaredHeight}p"
                     else -> "画质未知"
                 }
+                val probeMs = status?.probe?.firstByteMs
+                val speedHint = probeMs?.let { ms -> "${classifyLatencyTier(ms).label} ${ms}ms" }
                 TvAction(line.name.ifBlank { "线路 ${index + 1}" }, Modifier.fillMaxWidth().heightIn(min = 52.dp)
                     .then(if (active == null && index == 0 && startLine != null) Modifier.focusRequester(first) else Modifier),
+                    selected = status?.current == true,
                     supportingText = listOfNotNull(quality, (if (active?.playing == true) "正在播放" else "当前线路")
                         .takeIf { status?.current == true }, status?.connection ?: "未测",
                         "下次选台优先".takeIf { status?.nextTunePreferred == true }).joinToString(" · "),
+                    endLabel = speedHint,
                     enabled = active != null || startLine != null, contentAlignment = Alignment.CenterStart,
                     showIcon = status?.current == true, glyph = ActionGlyph.PLAY, listRow = true) {
                     if (active != null) action("select", index.toString()) else startLine?.invoke(line, episode)
@@ -144,7 +151,7 @@ import kotlinx.coroutines.*
     val lines = remember(media) { liveRouteEntries(media) }
     val routes = remember(media) { liveRouteSet(media) }
     var results by remember(media, source) { mutableStateOf<Map<Int, LiveSpeed.Result>>(emptyMap()) }
-    var active by remember(media, source) { mutableIntStateOf(-1) }
+    var activeSet by remember(media, source) { mutableStateOf<Set<Int>>(emptySet()) }
     var message by remember { mutableStateOf("") }
     var job by remember { mutableStateOf<Job?>(null) }
     var playing by remember(controller) { mutableStateOf(controller?.playWhenReady == true) }
@@ -186,25 +193,63 @@ import kotlinx.coroutines.*
         }
     }
     TvDialog(::dismiss, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        PlayerCinemaOverlay {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-            Column(Modifier.fillMaxWidth(0.85f).widthIn(max = 820.dp).fillMaxHeight(0.9f).background(Raised).padding(20.dp),
+            TvGlassDialogSurface(Modifier.fillMaxWidth(0.85f).widthIn(max = 820.dp).fillMaxHeight(0.9f)) {
+            Column(Modifier.fillMaxSize().padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("线路测速 · ${media.title}", color = Ink, fontSize = 23.sp)
+                Text("线路测速 · ${media.title}", color = Ink, fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
                 LazyColumn(Modifier.weight(1f).fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    item { Text("逐条测试，每条最多 5 秒、全部响应最多 320 KiB。测速只判断连接和样本速率。", color = Muted, fontSize = 15.sp) }
+                    item { Text("4 路并发测速，每条最多 3.5 秒、全部响应最多 320 KiB。测速只判断连接和样本速率。", color = Muted, fontSize = 15.sp) }
                     item { Text("测速期间暂停播放；恢复播放或关闭面板即停止。结束后保持暂停，不自动换线。", color = Muted, fontSize = 15.sp) }
                     itemsIndexed(lines) { index, (line, episode) ->
                         val result = results[index]
                         var focused by remember { mutableStateOf(false) }
                         val showFocus = focused && LocalWindowInfo.current.isWindowFocused
-                        Column(Modifier.fillMaxWidth().border(2.dp, if (showFocus) FocusOutline else Color.Transparent)
-                            .onFocusChanged { focused = it.isFocused }.semantics(mergeDescendants = true) {}.focusable().padding(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        val sample = result?.sample
+                        val latencyBadge: Pair<String, Color>? = when {
+                            index in activeSet -> "采样中…" to Amber
+                            sample != null -> {
+                                val tier = classifyLatencyTier(sample.firstByteMs)
+                                val color = when (tier) {
+                                    LatencyTier.FAST -> Success
+                                    LatencyTier.MODERATE -> WarningText
+                                    LatencyTier.SLOW -> ErrorText
+                                }
+                                "${tier.label} · ${sample.firstByteMs} ms" to color
+                            }
+                            result != null && result.message.isNotBlank() -> "超时/异常" to ErrorText
+                            else -> null
+                        }
+                        Column(
+                            Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(if (showFocus) FocusedSurface else Surface)
+                                .border(if (showFocus) 2.dp else 1.dp, if (showFocus) FocusOutline else SubtleOutline, RoundedCornerShape(12.dp))
+                                .onFocusChanged { focused = it.isFocused }
+                                .semantics(mergeDescendants = true) {}
+                                .focusable()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                        ) {
                             val name = line.name.ifBlank { "线路 ${index + 1}" }
-                            Text("${index + 1}. $name · ${episode.name}", color = Ink, fontSize = 18.sp)
-                            Text(if (index == active) "正在采样…" else result?.sample?.let {
-                                "${if (it.segment) "HLS片段" else "HTTP内容"} · 首字节 ${it.firstByteMs} ms · 采样 ${it.bytes / 1024} KiB / ${it.transferMs} ms · " +
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Text("${index + 1}. $name · ${episode.name}", Modifier.weight(1f), color = Ink, fontSize = 17.sp, fontWeight = FontWeight.Medium, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+                                if (latencyBadge != null) {
+                                    Text(
+                                        latencyBadge.first,
+                                        Modifier.clip(RoundedCornerShape(8.dp)).background(latencyBadge.second.copy(alpha = 0.16f)).padding(horizontal = 8.dp, vertical = 3.dp),
+                                        color = latencyBadge.second,
+                                        fontSize = 13.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                            Text(if (index in activeSet) "正在并发采样…" else sample?.let {
+                                "${if (it.segment) "HLS片段" else "HTTP内容"} · 采样 ${it.bytes / 1024} KiB / ${it.transferMs} ms · " +
                                     if (it.transferMs < 50) "样本过短，不估算速率" else "${it.kibPerSecond} KiB/s"
-                            } ?: result?.message ?: "尚未测试", color = if (index == active) Amber else Muted, fontSize = 15.sp)
+                            } ?: result?.message ?: "尚未测试", color = if (index in activeSet) Amber else Muted, fontSize = 14.sp)
                         }
                     }
                 }
@@ -220,43 +265,62 @@ import kotlinx.coroutines.*
                                     val revision = withContext(Dispatchers.IO) { source?.let { library.activeRevision(it.origin) } }
                                     if (revision == null || !valid(revision)) { message = "来源已变更或停用，请重新打开"; return@launch }
                                     testedRevision = revision
-                                    controller?.pause(); results = emptyMap(); message = "测速中 · ${lines.size}条线路"
+                                    controller?.pause(); results = emptyMap(); message = "4 路并发测速中 · ${lines.size} 条线路"
                                     if (withTimeoutOrNull(2000) { while (controller?.playWhenReady == true) delay(25); true } != true) {
                                         message = "未能暂停播放，测速已停止"; return@launch
                                     }
                                     val currentItem = controller?.currentMediaItem?.mediaId
-                                    for ((index, entry) in lines.withIndex()) {
-                                        ensureActive()
-                                        if (!valid(revision)) { message = "来源已变更或停用，请重新打开"; return@launch }
-                                        if (controller?.currentMediaItem?.mediaId != currentItem) { message = "播放线路已变化，测速已停止"; return@launch }
-                                        if (controller?.playWhenReady == true) { message = "已恢复播放，测速已停止"; return@launch }
-                                        active = index
-                                        val url = entry.second.url
-                                        val result = if (!url.startsWith("http://", true) && !url.startsWith("https://", true))
-                                            LiveSpeed.Result(message = "此协议暂不支持HTTP采样")
-                                        else LiveSpeed.measure(url, SourceHttpRedirects.playbackHeaders(source, url))
-                                        if (!valid(revision)) { message = "来源已变更或停用，请重新打开"; return@launch }
-                                        ensureActive()
-                                        if (controller?.currentMediaItem?.mediaId != currentItem) { message = "播放线路已变化，测速已停止"; return@launch }
-                                        results = results + (index to result)
-                                        if (controller != null && currentItem != null && controller.currentMediaItem?.mediaId == currentItem) {
-                                            controller.sendCustomCommand(SessionCommand(LIVE_ROUTE_ACTION, android.os.Bundle.EMPTY),
-                                                android.os.Bundle().apply {
-                                                    putString("channel", media.id); putString("routes", routes)
-                                                    putString("operation", "recordProbe"); putString("value", index.toString())
-                                                    putString("itemId", currentItem)
-                                                    result.writeTo(this)
-                                                })
-                                        }
+                                    val startedAt = android.os.SystemClock.elapsedRealtime()
+                                    val semaphore = kotlinx.coroutines.sync.Semaphore(4)
+                                    val aborted = java.util.concurrent.atomic.AtomicBoolean(false)
+                                    coroutineScope {
+                                        lines.mapIndexed { index, entry ->
+                                            launch {
+                                                semaphore.acquire()
+                                                try {
+                                                    if (aborted.get()) return@launch
+                                                    ensureActive()
+                                                    if (!valid(revision)) { aborted.set(true); message = "来源已变更或停用，请重新打开"; return@launch }
+                                                    if (controller?.currentMediaItem?.mediaId != currentItem) { aborted.set(true); message = "播放线路已变化，测速已停止"; return@launch }
+                                                    if (controller?.playWhenReady == true) { aborted.set(true); message = "已恢复播放，测速已停止"; return@launch }
+                                                    activeSet = activeSet + index
+                                                    val url = entry.second.url
+                                                    val result = if (!url.startsWith("http://", true) && !url.startsWith("https://", true))
+                                                        LiveSpeed.Result(message = "此协议暂不支持HTTP采样")
+                                                    else LiveSpeed.measure(url, SourceHttpRedirects.playbackHeaders(source, url), timeoutMs = 3_500L)
+                                                    if (aborted.get() || !valid(revision)) { aborted.set(true); return@launch }
+                                                    ensureActive()
+                                                    if (controller?.currentMediaItem?.mediaId != currentItem) { aborted.set(true); return@launch }
+                                                    results = results + (index to result)
+                                                    if (controller != null && currentItem != null && controller.currentMediaItem?.mediaId == currentItem) {
+                                                        controller.sendCustomCommand(SessionCommand(LIVE_ROUTE_ACTION, android.os.Bundle.EMPTY),
+                                                            android.os.Bundle().apply {
+                                                                putString("channel", media.id); putString("routes", routes)
+                                                                putString("operation", "recordProbe"); putString("value", index.toString())
+                                                                putString("itemId", currentItem)
+                                                                result.writeTo(this)
+                                                            })
+                                                    }
+                                                } finally {
+                                                    activeSet = activeSet - index
+                                                    semaphore.release()
+                                                }
+                                            }
+                                        }.joinAll()
                                     }
-                                    message = "测速完成，保持暂停"
-                                } finally { active = -1 }
+                                    if (!aborted.get()) {
+                                        val sec = String.format(java.util.Locale.US, "%.1f", (android.os.SystemClock.elapsedRealtime() - startedAt) / 1000.0)
+                                        message = "${lines.size} 路并发测速完成（耗时 ${sec}s），保持暂停"
+                                    }
+                                } finally { activeSet = emptySet() }
                             }
                         }
                     }
                     TvAction("关闭测速", onClick = ::dismiss)
                 }
             }
+            }
+        }
         }
         LaunchedEffect(inputMode) { withFrameNanos { }; startFocus.requestFocus() }
     }

@@ -1,6 +1,7 @@
 package com.freedesk.tv
 
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -10,8 +11,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -39,9 +42,12 @@ import kotlinx.coroutines.withContext
         finally { loading = false }
     }
     TvDialog(close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        PlayerCinemaOverlay {
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-            Column(Modifier.fillMaxHeight().fillMaxWidth(0.5f).background(Raised).padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text("默认解析器", fontSize = 25.sp, color = Ink)
+            TvGlassDrawerSurface(Modifier.fillMaxHeight().fillMaxWidth(0.46f).widthIn(min = 380.dp, max = 520.dp)) {
+            Column(Modifier.fillMaxSize().padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text("默认解析器", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                 Text("已启用自动切换：首选不可用时自动轮询其他可用解析器；此处可调整优先项", color = Muted)
                 registry?.let { Text("${it.source.name} · 修订${it.snapshot.revision}", color = Muted) }
                 if (message.isNotBlank()) Text(message, color = Amber)
@@ -75,6 +81,8 @@ import kotlinx.coroutines.withContext
                 }
                 TvAction("返回", Modifier.fillMaxWidth().focusRequester(closeFocus), onClick = close)
             }
+            }
+        }
         }
     }
 }

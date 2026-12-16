@@ -74,10 +74,30 @@ internal object Migration {
         val searches = array("searches")
         for (i in 0 until searches.length()) require(searches.getString(i).length in 1..300 && searches.getString(i).none(Char::isISOControl)) { "搜索词无效" }
         root.put("searches", JSONArray(searches.let { (0 until it.length()).map(it::getString).distinct() }))
-        require(listOf("favorites", "history", "sources", "playlists", "searches").any { root.getJSONArray(it).length() > 0 }) { "迁移包没有任何可恢复的数据" }
+        val skipMemories = JSONArray()
+        val rawSkips = root.optJSONArray("skipMemories")
+        if (rawSkips != null) {
+            for (i in 0 until minOf(rawSkips.length(), 500)) {
+                val item = rawSkips.optJSONObject(i) ?: continue
+                val key = item.optString("key").trim()
+                val title = item.optString("title").trim()
+                if (key.isEmpty() && title.isEmpty()) continue
+                skipMemories.put(
+                    JSONObject()
+                        .put("key", key.ifBlank { SourceSearchScheduler.skipMemoryKey(title) })
+                        .put("title", title.ifBlank { key })
+                        .put("introMs", item.optLong("introMs", 0L).coerceIn(0L, 15 * 60_000L))
+                        .put("outroMs", item.optLong("outroMs", 0L).coerceIn(0L, 15 * 60_000L))
+                        .put("enabled", item.optBoolean("enabled", true))
+                        .put("updatedAt", item.optLong("updatedAt", 0L).coerceAtLeast(0L))
+                )
+            }
+        }
+        require(listOf("favorites", "history", "sources", "playlists", "searches").any { root.getJSONArray(it).length() > 0 } || skipMemories.length() > 0) { "迁移包没有任何可恢复的数据" }
         // Do not re-export unknown top-level extensions from an untrusted package.
         return JSONObject().put("schemaVersion", SCHEMA).put("app", "Freedesk-TV").put("exportedAt", root.optLong("exportedAt")).apply {
             listOf("favorites", "history", "sources", "playlists", "searches").forEach { put(it, root.getJSONArray(it)) }
+            if (skipMemories.length() > 0) put("skipMemories", skipMemories)
         }
     }
     private fun publicUrl(value: String): String = runCatching {
@@ -114,11 +134,19 @@ internal object Migration {
         val searches = db.rawQuery("SELECT term FROM search", null).use { cursor ->
             buildList { while (cursor.moveToNext()) add(cursor.getString(0)) }
         }
+        val skips = JSONArray().apply {
+            SkipMemoryStore.all().forEach { m ->
+                put(JSONObject().put("key", m.titleKey).put("title", m.displayTitle)
+                    .put("introMs", m.introMs).put("outroMs", m.outroMs)
+                    .put("enabled", m.enabled).put("updatedAt", m.updatedAt))
+            }
+        }
         return prepare(JSONObject().put("schemaVersion", SCHEMA).put("app", "Freedesk-TV")
             .put("exportedAt", System.currentTimeMillis())
             .put("favorites", JSONArray(favorites)).put("history", JSONArray(history))
             .put("playlists", JSONArray(playlists)).put("sources", JSONArray(sources))
-            .put("searches", JSONArray(searches)).toString()).toString(2)
+            .put("searches", JSONArray(searches))
+            .put("skipMemories", skips).toString()).toString(2)
         } finally { db.endTransaction() }
     }
 
@@ -189,7 +217,17 @@ internal object Migration {
             changed = MigrationUndo.record(store, before, backup)
             db.setTransactionSuccessful()
         } finally { db.endTransaction() }
-        if (changed == 0) {
+        val skipArr = root.optJSONArray("skipMemories")
+        if (skipArr != null) {
+            for (i in 0 until skipArr.length()) {
+                val row = skipArr.optJSONObject(i) ?: continue
+                val title = row.optString("title").ifBlank { row.optString("key") }
+                if (title.isNotBlank()) {
+                    SkipMemoryStore.save(title, row.optLong("introMs", 0L), row.optLong("outroMs", 0L), row.optBoolean("enabled", true))
+                }
+            }
+        }
+        if (changed == 0 && (skipArr == null || skipArr.length() == 0)) {
             File(backups, backup).delete()
             return "本次迁移没有资料变更，保留此前的撤销记录"
         }

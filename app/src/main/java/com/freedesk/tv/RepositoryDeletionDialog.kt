@@ -29,7 +29,8 @@ import kotlinx.coroutines.launch
     var bodyFocused by remember { mutableStateOf(false) }
     TvDialog(onDismissRequest = { if (!busy) dismiss() }) {
         CompositionLocalProvider(LocalDensity provides density) {
-            Column(Modifier.widthIn(max = 680.dp).heightIn(max = 600.dp).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp),
+            TvGlassDialogSurface(Modifier.widthIn(max = 680.dp).heightIn(max = 600.dp)) {
+            Column(Modifier.fillMaxWidth().padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("删除当前仓库", color = Ink, fontSize = 25.sp)
                 Column(Modifier.weight(1f, fill = false).fillMaxWidth()
@@ -48,15 +49,15 @@ import kotlinx.coroutines.launch
                         }
                     }.focusable().verticalScroll(scroll), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     Text(preview.origin.ifBlank { "本地与旧版来源" }, color = Muted, fontSize = 14.sp)
-                    Text("删除 ${preview.sources} 个来源和 ${preview.snapshots} 份修订快照。", color = Ink, fontSize = 18.sp)
-                    Text("收藏和播放历史保留，原来源会显示失联。其他仓库不受影响；重新导入后需重新审核动态来源。", color = Amber, fontSize = 16.sp)
-                    if (error.isNotBlank()) Text(error, color = Amber, fontSize = 16.sp)
+                    StatusPanel("将永久删除 ${preview.sources} 个来源和 ${preview.snapshots} 份修订快照；收藏和历史保留但原来源将失联。", failed = true)
+                    if (error.isNotBlank()) Text(error, color = ErrorText, fontSize = 16.sp)
                     if (busy) Text("正在删除…", color = Muted, fontSize = 16.sp)
                 }
                 Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    TvAction("取消", Modifier.weight(1f).focusRequester(cancel).focusProperties { up = body; canFocus = !busy }) { if (!busy) dismiss() }
+                    TvAction("取消", Modifier.weight(1f).focusRequester(cancel).focusProperties { up = body; canFocus = !busy }, primary = true) { if (!busy) dismiss() }
                     TvAction("删除此仓库", Modifier.weight(1f).focusProperties { up = body; canFocus = !busy }) { if (!busy) confirm() }
                 }
+            }
             }
             LaunchedEffect(busy) { if (!busy) cancel.requestFocus() }
         }

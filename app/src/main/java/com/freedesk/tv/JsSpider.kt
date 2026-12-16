@@ -37,8 +37,11 @@ internal class JsSpider(private val script: String, private val tag: String) : S
     private var activeInvocation: String? = null
     private var extend = ""
 
+    private var storage: JsScopedStorage = JsScopedStorage(null)
+
     override fun init(context: Context, extend: String) {
         this.extend = extend
+        this.storage = JsScopedStorage.forSource(context, tag)
         try { runBlocking(dispatcher) { initializeEngine() } }
         catch (failure: Throwable) { destroy(); throw failure }
     }
@@ -57,6 +60,8 @@ internal class JsSpider(private val script: String, private val tag: String) : S
             instance.function("__pdfh") { args -> DrpyPdf.value(args.getOrNull(0) as? String ?: "", args.getOrNull(1) as? String ?: "") }
             instance.function("__pd") { args -> DrpyPdf.absolute(args.getOrNull(0) as? String ?: "", args.getOrNull(1) as? String ?: "", args.getOrNull(2) as? String ?: "") }
             instance.function("__local") { args -> localUrl(args.getOrNull(0) as? String ?: "{}") }
+            instance.function("__storage") { args -> storage.handle(args.getOrNull(0) as? String ?: "{}") }
+            instance.function("__crypto") { args -> JsCryptoBridge.handle(args.getOrNull(0) as? String ?: "{}") }
             instance.function("__complete") { args ->
                 if (args.getOrNull(0) == activeInvocation) completion?.complete(args.getOrNull(1) as? String ?: "null")
                 null
@@ -66,7 +71,8 @@ internal class JsSpider(private val script: String, private val tag: String) : S
                 null
             }
             instance.evaluate<Any?>(BOOTSTRAP, "freedesk-profile-v1.js", false)
-            instance.evaluate<Any?>(script, "$tag.js", false)
+            instance.evaluate<Any?>(JsBootstrapV2.SCRIPT, "freedesk-profile-v2.js", false)
+            instance.evaluate<Any?>(JsModulePreprocessor.preprocess(script), "$tag.js", false)
             invoke("init", listOf(extend), true)
         } catch (failure: Throwable) {
             val failed = quickJs; quickJs = null

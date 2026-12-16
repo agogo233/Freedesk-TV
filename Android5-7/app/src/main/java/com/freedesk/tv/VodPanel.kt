@@ -2,6 +2,7 @@ package com.freedesk.tv
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -11,7 +12,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -29,12 +32,13 @@ import androidx.tv.material3.Text
     var message by remember { mutableStateOf("") }
     fun back() { if (mode == "线路" && episodes) { episodes = false; message = "" } else dismiss() }
     TvDialog({ back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        PlayerCinemaOverlay {
         BackHandler { back() }
         val window = remember(lineEpisodes, descending, page) { episodeWindow(lineEpisodes, descending, page) }
         val target = window.entries.firstOrNull { it == current } ?: window.entries.firstOrNull()
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-          BoxWithConstraints(Modifier.fillMaxHeight().fillMaxWidth(0.48f).widthIn(max = 620.dp)
-              .background(Raised).padding(24.dp)) {
+          TvGlassDrawerSurface(Modifier.fillMaxHeight().fillMaxWidth(0.48f).widthIn(min = 380.dp, max = 580.dp)) {
+          BoxWithConstraints(Modifier.fillMaxSize().padding(22.dp)) {
             val columns = (maxWidth / (112.dp * LocalDensity.current.fontScale)).toInt().coerceIn(1, 4)
             key(episodes, page, descending, lineIndex, columns) {
                 val focus = remember { FocusRequester() }
@@ -43,7 +47,7 @@ import androidx.tv.material3.Text
                 val scroll = rememberLazyListState(initialFirstVisibleItemIndex = if (targetIndex > 4) targetIndex - 1 else 0)
                 LaunchedEffect(Unit) { withFrameNanos { }; focus.requestFocus() }
                 LazyColumn(Modifier.fillMaxSize(), state = scroll, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    item { Text(if (episodes) "选集 · ${line?.name.orEmpty()}" else "切换线路", fontSize = 25.sp, color = Ink) }
+                    item { Text(if (episodes) "选集 · ${line?.name.orEmpty()}" else "切换线路", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink) }
                     if (message.isNotEmpty()) item { Text(message, color = Amber) }
                     if (!episodes) {
                         if (media.lines.isEmpty()) item { Text("没有可选线路") }
@@ -66,7 +70,7 @@ import androidx.tv.material3.Text
                         item { Text("${window.page + 1} / ${window.pageCount} 段 · 共 ${line?.episodes?.size ?: 0} 集", color = Muted) }
                         if (target == null) item { Text("此线路没有剧集") }
                         itemsIndexed(window.entries.chunked(columns)) { _, row -> Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                            row.forEach { episode -> TvAction(episode.name, Modifier.weight(1f).then(if (episode == target) Modifier.focusRequester(focus) else Modifier), selected = episode == current && line?.name == currentLine) {
+                            row.forEach { episode -> TvAction(episode.name, Modifier.weight(1f).then(if (episode == target) Modifier.focusRequester(focus) else Modifier), selected = episode == current && line?.name == currentLine, showIcon = false) {
                                 if (line != null) select(line, episode, false)
                             } }
                             repeat(columns - row.size) { Spacer(Modifier.weight(1f)) }
@@ -76,6 +80,8 @@ import androidx.tv.material3.Text
                 }
             }
           }
+          }
+        }
         }
     }
 }

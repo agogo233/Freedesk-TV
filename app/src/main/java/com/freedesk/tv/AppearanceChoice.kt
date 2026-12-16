@@ -39,9 +39,9 @@ import androidx.tv.material3.Text
                 if (runCatching { focus.requestFocus() }.getOrDefault(false)) break
             }
         }
-        Column(Modifier.widthIn(max = 520.dp).fillMaxWidth().heightIn(max = 480.dp)
-            .background(Raised, RoundedCornerShape(16.dp)).padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        TvGlassDialogSurface(Modifier.widthIn(max = 520.dp).fillMaxWidth().heightIn(max = 480.dp)) {
+        Column(Modifier.fillMaxWidth().padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)) {
             Text(title, color = Ink, fontSize = 22.sp)
             LazyColumn(Modifier.fillMaxWidth().weight(1f, fill = false), state = list,
                 contentPadding = PaddingValues(4.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
@@ -53,6 +53,7 @@ import androidx.tv.material3.Text
                 item { TvAction("取消", Modifier.fillMaxWidth(), listRow = true, glyph = ActionGlyph.BACK,
                     contentAlignment = Alignment.CenterStart, onClick = close) }
             }
+        }
         }
     }
 }

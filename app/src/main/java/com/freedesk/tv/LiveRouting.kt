@@ -215,15 +215,12 @@ internal class LiveRouting(
         (!stalled || selection?.let { it.itemId == item.mediaId && (it.firstFrame || it.audioPlayed) } == true)
 
     fun shouldRecoverStall(itemId: String, elapsedMs: Long): Boolean {
-        if (elapsedMs >= 15_000) return true
-        if (elapsedMs < 8_000) return false
-        val current = selection?.takeIf { it.itemId == itemId && !it.firstFrame && !it.audioPlayed && !it.locked && !it.invalidated }
-            ?: return false
-        if (connectivity?.activeNetwork != network || shifted()) return false
-        val now = SystemClock.elapsedRealtime()
-        return liveFallbackCandidates(current.media, current.attempts).any { (_, episode) ->
-            evidence(current, episode.url)?.evidence?.freshAt(now)?.let { it.lastStable != null && now >= it.retryAt } == true
-        }
+        val current = selection?.takeIf { it.itemId == itemId && !it.invalidated }
+        val firstFramePending = current != null && !current.firstFrame && !current.audioPlayed
+        // 直播首帧 4.5s 未出帧即刻触发自动换线，播放中途卡死 8s 触发恢复，告别旧版 15s/30s 死等。
+        if (firstFramePending && elapsedMs >= 4_500) return true
+        if (elapsedMs >= 8_000) return true
+        return false
     }
 
     fun fallback(item: MediaItem, denied: Boolean): MediaItem? {
@@ -235,19 +232,20 @@ internal class LiveRouting(
             it.copy(lastStable = null, failures = failures, retryAt = now + (if (denied) 5 else failures) * 60_000L)
         }
         val shifted = shifted()
-        val next = if (denied || current.locked || shifted) null else
-            rank(current, liveFallbackCandidates(current.media, current.attempts)).firstOrNull()
+        // 单条线路 401/403 仅冷却当前线路，立即自动尝试同频道其余备用线路（不再一票否决整频道换线）。
+        val next = if (current.locked || shifted) null else
+            rank(current, liveRuntimeFallbackCandidates(current.media, current.attempts)).firstOrNull()
         if (next == null) {
             current.message = when {
                 denied -> "直播来源拒绝访问 · 请检查授权或刷新来源"
                 current.locked -> "线路已锁定 · 可重试或恢复自动选线"
                 shifted -> "时移中断 · 可选择回到直播"
-                else -> "直播未能自动恢复 · 请查看线路或重试"
+                else -> "当前频道所有备用线路均不可用 · 请切换其他频道"
             }
             publish()
             return null
         }
-        return lineItem(current, next, false, "正在恢复直播 · ${next.first.name}")
+        return lineItem(current, next, false, "正在自动切线 · ${next.first.name}")
     }
 
     suspend fun validCurrent(itemId: String): Boolean {
@@ -397,7 +395,7 @@ internal class LiveRouting(
         val candidates = rank(current, current.lines.filter { it.second.url != current.url })
         if (candidates.isEmpty()) return
         val start = current.cursor.mod(candidates.size)
-        val batch = (candidates.drop(start) + candidates.take(start)).take(2)
+        val batch = (candidates.drop(start) + candidates.take(start)).take(4)
         current.cursor = start + batch.size
         probeJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             try {
@@ -417,15 +415,27 @@ internal class LiveRouting(
                         }
                     }
                 }
-                for ((_, episode) in batch) {
-                    if (!probeStillValid(current, itemId, networkAtStart)) return@launch
-                    val result = LiveSpeed.measure(episode.url, SourceHttpRedirects.playbackHeaders(source, episode.url))
-                    val sourceValid = withContext(Dispatchers.IO) { source(current) } != null
-                    ensureActive()
-                    if (!sourceValid || !probeStillValid(current, itemId, networkAtStart)) return@launch
-                    recordProbe(current, episode, result)
+                val semaphore = kotlinx.coroutines.sync.Semaphore(4)
+                val probeStart = SystemClock.elapsedRealtime()
+                kotlinx.coroutines.coroutineScope {
+                    batch.map { (_, episode) ->
+                        launch {
+                            semaphore.acquire()
+                            try {
+                                if (!probeStillValid(current, itemId, networkAtStart)) return@launch
+                                val result = LiveSpeed.measure(episode.url, SourceHttpRedirects.playbackHeaders(source, episode.url), timeoutMs = 3_500L)
+                                val sourceValid = withContext(Dispatchers.IO) { source(current) } != null
+                                ensureActive()
+                                if (!sourceValid || !probeStillValid(current, itemId, networkAtStart)) return@launch
+                                recordProbe(current, episode, result)
+                            } finally {
+                                semaphore.release()
+                            }
+                        }
+                    }.forEach { it.join() }
                 }
-                current.message = "检测完成"
+                val elapsedSec = String.format(java.util.Locale.US, "%.1f", (SystemClock.elapsedRealtime() - probeStart) / 1000.0)
+                current.message = "${batch.size} 路并发测速完成（${elapsedSec}s）"
             } finally {
                 if (probeJob === kotlinx.coroutines.currentCoroutineContext()[Job]) {
                     revisionWatch?.cancel(); revisionWatch = null

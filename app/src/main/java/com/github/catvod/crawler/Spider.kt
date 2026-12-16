@@ -39,9 +39,10 @@ open class Spider {
                 maxRequestsPerHost = 16
             })
             .dns(com.freedesk.tv.Ipv4FirstDns)
-            .connectTimeout(8, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
-            .callTimeout(20, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .callTimeout(15, TimeUnit.SECONDS)
             .build()
         @JvmStatic fun safeDns(): Dns = com.freedesk.tv.Ipv4FirstDns
         @JvmStatic fun client(): OkHttpClient = http

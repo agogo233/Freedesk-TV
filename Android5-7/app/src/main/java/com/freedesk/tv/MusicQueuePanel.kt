@@ -2,6 +2,7 @@ package com.freedesk.tv
 
 import android.os.Bundle
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -9,11 +10,13 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -80,24 +83,37 @@ import java.util.concurrent.TimeUnit
         } else if (inputRevision == startedAt) actionFocus.requestFocus()
     }
     TvDialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .35f)).onPreviewKeyEvent { event ->
+        PlayerCinemaOverlay {
+        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .42f)).onPreviewKeyEvent { event ->
             if (event.type == KeyEventType.KeyDown && event.key in listOf(Key.DirectionUp, Key.DirectionDown, Key.DirectionRight)) inputRevision++
             if (event.key == Key.Back || mode == "rows" && event.key == Key.DirectionLeft) {
                 if (event.type == KeyEventType.KeyUp) back()
                 true
             } else false
         }, contentAlignment = Alignment.CenterEnd) {
-            Column(Modifier.fillMaxWidth(.44f).fillMaxHeight().background(Raised).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("队列 · ${queue.size} 首", fontSize = 25.sp, color = Ink)
+            TvGlassDrawerSurface(Modifier.fillMaxWidth(.44f).widthIn(min = 380.dp, max = 520.dp).fillMaxHeight()) {
+            Column(Modifier.fillMaxSize().padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text("队列 · ${queue.size} 首", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                 if (message.isNotBlank()) Text(message, color = Amber)
                 if (busy) Text("正在更新…", color = Muted)
                 when (mode) {
-                    "rows" -> LazyColumn(Modifier.weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                        item { Text("确认打开行操作；左／返回关闭", color = Muted) }
+                    "rows" -> LazyColumn(Modifier.weight(1f), state = list, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        item { Text("确认打开行操作；左／返回关闭", color = Muted, fontSize = 14.sp) }
                         itemsIndexed(queue, key = { _, item -> item.mediaId }) { index, item ->
-                            TvAction("${index + 1}. ${item.mediaMetadata.title}${if (item.mediaId == currentId) " · 当前曲目" else ""}${if (item.mediaMetadata.extras?.getBoolean("removeAfterPlay") == true) " · 播完移除" else ""}",
+                            val isCurrent = item.mediaId == currentId
+                            val deferRemove = item.mediaMetadata.extras?.getBoolean("removeAfterPlay") == true
+                            TvAction(
+                                "${index + 1}. ${item.mediaMetadata.title}",
                                 Modifier.fillMaxWidth().then(if (item.mediaId == anchor) Modifier.focusRequester(rowFocus) else Modifier)
-                                    .onFocusChanged { if (it.isFocused) anchor = item.mediaId }) { if (!busy) { anchor = item.mediaId; mode = "actions" } }
+                                    .onFocusChanged { if (it.isFocused) anchor = item.mediaId },
+                                selected = isCurrent,
+                                endLabel = listOfNotNull(if (isCurrent) "正在播" else null, if (deferRemove) "播完移除" else null).joinToString(" · ").ifBlank { null },
+                                listRow = true,
+                                showIcon = isCurrent,
+                                glyph = ActionGlyph.MUSIC,
+                                contentAlignment = Alignment.CenterStart,
+                            ) { if (!busy) { anchor = item.mediaId; mode = "actions" } }
                         }
                         if (queue.isEmpty()) item { Text("队列为空", color = Muted) }
                         if (queue.isNotEmpty()) item { TvAction("清空队列") { if (!busy) mode = "clear" } }
@@ -147,6 +163,8 @@ import java.util.concurrent.TimeUnit
                     }
                 }
             }
+            }
+        }
         }
     }
 }

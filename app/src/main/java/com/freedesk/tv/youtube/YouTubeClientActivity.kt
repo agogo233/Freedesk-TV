@@ -21,8 +21,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
@@ -31,11 +34,18 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.BlendMode
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.platform.LocalContext
@@ -78,8 +88,11 @@ class YouTubeClientActivity : ComponentActivity() {
         setContent {
             val display = rememberTvDisplay()
             if (display != null) TvDisplayTheme(display) {
-                val store = remember { YouTubeAccountStore(applicationContext) }
-                YouTubeAccountHost(store) { finish() }
+                @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
+                CompositionLocalProvider(LocalBringIntoViewSpec provides TvPivotBringIntoViewSpec) {
+                    val store = remember { YouTubeAccountStore(applicationContext) }
+                    YouTubeAccountHost(store) { finish() }
+                }
             }
             else YouTubeOpening("正在读取界面设置…") { finish() }
         }
@@ -671,11 +684,10 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
       }
         return
     }
-    val background = if (display.lowPower) Modifier.background(Back) else Modifier.background(LocalTvPalette.current.backgroundBrush)
-    val topicPadding = if (display.denseTv) PaddingValues(horizontal = 6.dp, vertical = 4.dp) else PaddingValues(8.dp)
     val catalogCardWidth = televisionCardWidth(if (display.denseTv) 210f else 224f, display.layoutTextScale).dp
     val catalogGap = if (display.denseTv) 8.dp else 12.dp
-    Row(Modifier.fillMaxSize().then(background).tvControlPadding(display).onPreviewKeyEvent { event ->
+    TvThemeBackdrop(Modifier.fillMaxSize(), lowPower = display.lowPower) {
+    Row(Modifier.fillMaxSize().tvControlPadding(display).onPreviewKeyEvent { event ->
         val key = event.nativeKeyEvent
         when (key.keyCode) {
             android.view.KeyEvent.KEYCODE_DPAD_CENTER, android.view.KeyEvent.KEYCODE_ENTER, android.view.KeyEvent.KEYCODE_NUMPAD_ENTER -> when {
@@ -803,14 +815,14 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
                     for (suggestion in searchSuggestions) item(key = suggestion) { TvAction(suggestion, showIcon = false, uiScale = 1f) { submitSearch(suggestion) } }
                 }
             }
-            if (section == "首页" && channel.isBlank()) LazyRow(Modifier.focusRestorer(), contentPadding = topicPadding, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (section == "首页" && channel.isBlank()) YouTubeTopicRow(display.denseTv, display.lowPower) {
                 for (topic in history.homeTopicIds().mapNotNull { id -> youtubeHomeTopics.firstOrNull { it.id == id } }) item(key = topic.id) {
                     TvAction(topic.label, selected = homeTopic == topic.id, showIcon = false, categoryChip = true) {
                         homeTopic = topic.id; rows = emptyList(); next = ""; anchor = ""; load()
                     }
                 }
             }
-            if (section in listOf("直播", "音乐") && channel.isBlank()) LazyRow(Modifier.focusRestorer(), contentPadding = topicPadding, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            if (section in listOf("直播", "音乐") && channel.isBlank()) YouTubeTopicRow(display.denseTv, display.lowPower) {
                 for (topic in if (section == "音乐") youtubeMusicTopics else youtubeLiveTopics) item(key = topic.id) {
                     TvAction(topic.label, selected = topic.id == if (section == "音乐") musicTopic else liveTopic, showIcon = false, categoryChip = true) {
                         if (section == "音乐") musicTopic = topic.id else liveTopic = topic.id
@@ -819,14 +831,14 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
                 }
             }
             if (section == "短剧" && channel.isBlank()) {
-                LazyRow(Modifier.focusRestorer(), contentPadding = topicPadding, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                YouTubeTopicRow(display.denseTv, display.lowPower) {
                     for (topic in youtubeDramaTopics.keys) item(key = topic) {
                         TvAction(topic, selected = dramaTopic == topic, showIcon = false, categoryChip = true) {
                             dramaTopic = topic; rows = emptyList(); next = ""; anchor = ""; load(refresh = true)
                         }
                     }
                 }
-                LazyRow(Modifier.focusRestorer(), contentPadding = topicPadding, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                YouTubeTopicRow(display.denseTv, display.lowPower) {
                     for (region in youtubeDramaRegions) item(key = region) {
                         TvAction(region, selected = dramaRegion == region, showIcon = false, categoryChip = true) {
                             dramaRegion = region; rows = emptyList(); next = ""; anchor = ""; load(refresh = true)
@@ -853,9 +865,28 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
                     catch (_: Exception) { message = "清空本机历史失败，请重试" }
                 }
             }
-            if (section != "账号" && message.isNotBlank()) Text(message, color = InfoText,
-                fontSize = (if (display.denseTv && rows.isNotEmpty()) 14 else 20).sp,
-                lineHeight = if (display.denseTv && rows.isNotEmpty()) 18.sp else TextUnit.Unspecified)
+            if (section != "账号" && message.isNotBlank()) {
+                val isErrorMsg = message.contains("失败") || message.contains("无法") || message.contains("超时") || message.contains("错误") || message.contains("QUOTA")
+                TvSurfaceCard(focused = false, modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+                    Row(
+                        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                    ) {
+                        ActionIcon(if (isErrorMsg) ActionGlyph.INFO else ActionGlyph.CHECK, if (isErrorMsg) ErrorText else Amber, Modifier.size(22.dp))
+                        Text(
+                            message,
+                            color = if (isErrorMsg) ErrorText else Ink,
+                            fontSize = (if (display.denseTv && rows.isNotEmpty()) 14 else 16).sp,
+                            lineHeight = 21.sp,
+                            modifier = Modifier.weight(1f),
+                        )
+                        if (isErrorMsg && !busy) {
+                            TvAction("重试", primary = true, categoryChip = true, glyph = ActionGlyph.REFRESH) { load() }
+                        }
+                    }
+                }
+            }
             if (section == "搜索" && !busy && youtubeSearchBackend(searchFilter, signed) == "data-api-v1" &&
                 (message.contains("QUOTA_EXCEEDED") || message.contains("RESOURCE_EXHAUSTED") || message.contains("需要先在账号页扫码登录"))) {
                 TvAction("改用相关性搜索（清除附加筛选）", glyph = ActionGlyph.SEARCH, uiScale = 1f) {
@@ -866,10 +897,15 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
             if (playbackConsentNeeded && section != "账号") TvAction("前往账号检查播放授权") {
                 cancel(); clearPlaylistRoute(); clearChannelRoute(); section = "账号"; rows = emptyList(); next = ""; message = "现有只读授权不满足播放解析请求。可选择扩展权限重新扫码；取消时保留现有授权。"
             }
-            if (busy) FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(4.dp),
-                itemVerticalAlignment = Alignment.CenterVertically) {
-                Text(if (code != null) "等待手机授权…" else "正在连接 YouTube…", color = Muted, fontSize = 16.sp)
-                TvAction("取消", uiScale = 1f) { preparationPaused = true; cancel(); initialBuffer.clear(); message = "已取消" }
+            if (busy) TvSurfaceCard(focused = false, modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+                Row(
+                    Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                    Text(if (code != null) "等待手机授权…" else "正在连接 YouTube…", color = Ink, fontSize = 15.sp, modifier = Modifier.weight(1f))
+                    TvAction("取消", categoryChip = true, uiScale = 1f) { preparationPaused = true; cancel(); initialBuffer.clear(); message = "已取消" }
+                }
             }
             if (section != "账号") LazyVerticalGrid(TvGridColumns(catalogCardWidth, 4), Modifier.weight(1f), state = grid,
                 contentPadding = PaddingValues(catalogGap),
@@ -880,28 +916,33 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
                     val interaction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                     val pressed by interaction.collectIsPressedAsState()
                     val activeFocus = focused && LocalWindowInfo.current.isWindowFocused
-                    val shape = RoundedCornerShape(12.dp)
                     val cardModifier = if (itemKey == restoreAnchor) Modifier.focusRequester(catalogRestoreFocus) else Modifier
-                    Column(cardModifier.onFocusChanged {
-                        focused = it.isFocused
-                        if (it.isFocused) { anchor = itemKey; if (item.kind == "video") { preparationPaused = false; preparingId = item.id } }
-                    }
-                        .semantics(mergeDescendants = true) { this.focused = activeFocus }.background(if (activeFocus || pressed) FocusedSurface else Surface, shape)
-                        .border(2.dp, if (activeFocus) FocusOutline else Color.Transparent, shape).clickable(interactionSource = interaction, indication = null, role = Role.Button) {
-                            anchor = itemKey
-                            if (item.kind == "channel") {
-                                openChannel(item.id, item.title)
+                    TvSurfaceCard(
+                        focused = activeFocus || pressed,
+                        modifier = cardModifier
+                            .onFocusChanged {
+                                focused = it.isFocused
+                                if (it.isFocused) { anchor = itemKey; if (item.kind == "video") { preparationPaused = false; preparingId = item.id } }
                             }
-                            else if (item.kind == "playlist") {
-                                confirmBlockedUntil = android.os.SystemClock.uptimeMillis() + 500
-                                playlistParent = section; playlistParentAnchor = anchor; playlistParentRows = rows; playlistParentNext = next
-                                playlist = item.id; playlistTitle = item.title; section = "播放列表"; channel = ""; rows = emptyList(); next = ""; anchor = ""; load()
-                            }
-                            else if (item.kind == "video") {
-                                playbackQueue = youtubeQueueForSelection(playbackQueue, manualQueue, rows, item.id)
-                                openVideo(item)
-                            }
-                        }.padding(if (display.denseTv) 6.dp else 8.dp),
+                            .semantics(mergeDescendants = true) { this.focused = activeFocus }
+                            .clickable(interactionSource = interaction, indication = null, role = Role.Button) {
+                                anchor = itemKey
+                                if (item.kind == "channel") {
+                                    openChannel(item.id, item.title)
+                                }
+                                else if (item.kind == "playlist") {
+                                    confirmBlockedUntil = android.os.SystemClock.uptimeMillis() + 500
+                                    playlistParent = section; playlistParentAnchor = anchor; playlistParentRows = rows; playlistParentNext = next
+                                    playlist = item.id; playlistTitle = item.title; section = "播放列表"; channel = ""; rows = emptyList(); next = ""; anchor = ""; load()
+                                }
+                                else if (item.kind == "video") {
+                                    playbackQueue = youtubeQueueForSelection(playbackQueue, manualQueue, rows, item.id)
+                                    openVideo(item)
+                                }
+                            },
+                        cornerRadius = 12.dp,
+                    ) {
+                    Column(Modifier.fillMaxWidth().padding(if (display.denseTv) 6.dp else 8.dp),
                         verticalArrangement = Arrangement.spacedBy(if (display.denseTv) 4.dp else 6.dp)) {
                         Box(Modifier.align(Alignment.CenterHorizontally)
                             .then(if (display.largeText) Modifier.widthIn(max = 224.dp) else Modifier)
@@ -939,6 +980,7 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
                                 maxLines = 2, overflow = TextOverflow.Ellipsis)
                         }
                     }
+                    }
                 }
             }
             if (section != "账号" && (next.isNotBlank() || rows.isNotEmpty())) FlowRow(Modifier.fillMaxWidth(),
@@ -961,6 +1003,7 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
                 }
             }
         }
+    }
     }
     if (settingsOpen) YouTubeModuleSettings(history, close = ::closeModuleSettings, oauthConfigOpen = configOpen, openOAuth = { configOpen = true }, openAccount = { saveRoute(); settingsOpen = false; cancel(); clearPlaylistRoute(); clearChannelRoute(); section = "账号"; rows = emptyList(); next = "" },
         checkNetwork = { provider.connections() }, cachedItems = { catalogCache.itemCount() }, clearCache = { catalogCache.clear(); preparation.clear(); initialBuffer.clear() },
@@ -991,6 +1034,75 @@ private data class YouTubeStartup(val accountId: String, val history: YouTubeSet
         if (searchDraft.isNotBlank()) submitSearch(searchDraft)
     })
     if (searchHistoryOpen) YouTubeSearchHistoryDialog(history, close = { searchHistoryOpen = false }, select = { searchHistoryOpen = false; submitSearch(it) })
+}
+
+@Composable
+private fun YouTubeTopicRow(
+    denseTv: Boolean,
+    lowPower: Boolean,
+    content: LazyListScope.() -> Unit,
+) {
+    val listState = rememberLazyListState()
+    val showStartFade by remember(listState) { derivedStateOf { listState.canScrollBackward } }
+    val showEndFade by remember(listState) { derivedStateOf { listState.canScrollForward } }
+    val contentPadding = if (denseTv) {
+        PaddingValues(start = 6.dp, end = 44.dp, top = 4.dp, bottom = 4.dp)
+    } else {
+        PaddingValues(start = 8.dp, end = 48.dp, top = 6.dp, bottom = 6.dp)
+    }
+    val edgeFadeModifier = if (!lowPower && (showStartFade || showEndFade)) {
+        Modifier
+            .graphicsLayer(compositingStrategy = CompositingStrategy.Offscreen)
+            .drawWithContent {
+                drawContent()
+                if (showStartFade) {
+                    val startWidth = 24.dp.toPx().coerceAtMost(size.width * 0.12f)
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Transparent, Color.Black),
+                            startX = 0f,
+                            endX = startWidth,
+                        ),
+                        topLeft = Offset.Zero,
+                        size = Size(startWidth, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+                if (showEndFade) {
+                    val endWidth = 48.dp.toPx().coerceAtMost(size.width * 0.20f)
+                    val startX = (size.width - endWidth).coerceAtLeast(0f)
+                    drawRect(
+                        brush = Brush.horizontalGradient(
+                            colors = listOf(Color.Black, Color.Transparent),
+                            startX = startX,
+                            endX = size.width,
+                        ),
+                        topLeft = Offset(startX, 0f),
+                        size = Size(endWidth, size.height),
+                        blendMode = BlendMode.DstIn,
+                    )
+                }
+            }
+    } else {
+        Modifier
+    }
+    Box(Modifier.fillMaxWidth()) {
+        LazyRow(
+            state = listState,
+            modifier = Modifier.fillMaxWidth().then(edgeFadeModifier).focusRestorer(),
+            contentPadding = contentPadding,
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            content = content,
+        )
+        if (lowPower && showEndFade) {
+            Box(
+                Modifier.align(Alignment.CenterEnd).padding(end = 6.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                TvLabel("›", color = Muted, fontSize = 16.sp, maxLines = 1)
+            }
+        }
+    }
 }
 
 internal fun deviceLoginQr(url: String): Bitmap {

@@ -63,4 +63,93 @@ class TvUiPolicyTest {
         assertEquals(PlayerBackLayer.CONTROLS, playerBackLayer(false, false, true))
         assertEquals(PlayerBackLayer.EXIT, playerBackLayer(false, false, false))
     }
+
+    @Test fun sixThemesPreserveLegacyIdsAndGroupGlassVersusSolidSeasons() {
+        assertEquals(6, TvThemeId.entries.size)
+        assertEquals(listOf(TvThemeId.OBSIDIAN_AMBER, TvThemeId.LIQUID_GLASS), TvThemeId.glassThemes)
+        assertEquals(listOf(TvThemeId.WINTER, TvThemeId.SPRING, TvThemeId.SUMMER, TvThemeId.AUTUMN), TvThemeId.seasonThemes)
+        assertTrue(TvThemeId.OBSIDIAN_AMBER.isDark && TvThemeId.OBSIDIAN_AMBER.isGlass)
+        assertTrue(!TvThemeId.LIQUID_GLASS.isDark && TvThemeId.LIQUID_GLASS.isGlass)
+        TvThemeId.seasonThemes.forEach { season ->
+            assertFalse("${season.id} should be light", season.isDark)
+            assertFalse("${season.id} should have zero glass background", season.isGlass)
+        }
+        // 老版本配置持久化 ID 升级零丢失；未知/缺失默认黑金曜石
+        assertEquals(TvThemeId.SPRING, TvThemeId.fromId("spring"))
+        assertEquals(TvThemeId.SUMMER, TvThemeId.fromId("summer"))
+        assertEquals(TvThemeId.AUTUMN, TvThemeId.fromId("autumn"))
+        assertEquals(TvThemeId.WINTER, TvThemeId.fromId("winter"))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, TvThemeId.fromId("obsidian_amber"))
+        assertEquals(TvThemeId.LIQUID_GLASS, TvThemeId.fromId("liquid_glass"))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, TvThemeId.fromId(null))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, TvThemeId.fromId(""))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, TvThemeId.fromId("unknown"))
+    }
+
+    @Test fun autoDayNightSwitchesFlagshipThemesByHourAndRoundTripsJson() {
+        assertEquals(TvThemeId.WINTER, resolveEffectiveTheme(TvThemeId.WINTER, autoDayNight = false, hourOfDay = 12))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, resolveEffectiveTheme(TvThemeId.SPRING, autoDayNight = true, hourOfDay = 0))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, resolveEffectiveTheme(TvThemeId.SPRING, autoDayNight = true, hourOfDay = 6))
+        assertEquals(TvThemeId.LIQUID_GLASS, resolveEffectiveTheme(TvThemeId.OBSIDIAN_AMBER, autoDayNight = true, hourOfDay = 7))
+        assertEquals(TvThemeId.LIQUID_GLASS, resolveEffectiveTheme(TvThemeId.OBSIDIAN_AMBER, autoDayNight = true, hourOfDay = 18))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, resolveEffectiveTheme(TvThemeId.LIQUID_GLASS, autoDayNight = true, hourOfDay = 19))
+        assertEquals(TvThemeId.OBSIDIAN_AMBER, resolveEffectiveTheme(TvThemeId.LIQUID_GLASS, autoDayNight = true, hourOfDay = 23))
+
+        val saved = TvDisplaySettings(season = TvThemeId.LIQUID_GLASS, autoDayNight = true)
+        val restored = TvDisplaySettings.from(saved.json())
+        assertEquals(TvThemeId.LIQUID_GLASS, restored.season)
+        assertTrue(restored.autoDayNight)
+
+        // 兼容 V1.0.204 无 autoDayNight 字段的旧 JSON
+        val legacyJson = org.json.JSONObject()
+            .put("schema", 1).put("textScale", 125).put("safeInset", 16)
+            .put("reduceMotion", false).put("lowPower", false)
+            .put("compact", true).put("posterWall", true)
+            .put("season", "autumn")
+        val legacy = TvDisplaySettings.from(legacyJson)
+        assertEquals(TvThemeId.AUTUMN, legacy.season)
+        assertFalse(legacy.autoDayNight)
+    }
+
+    @Test fun phaseBAudioFormatEqualizerLatencyAndHighSpecFallbackHelpers() {
+        assertEquals("FLAC", extractAudioFormatBadge("http://nas/music/track01.flac?token=1"))
+        assertEquals("DSD", extractAudioFormatBadge("smb://box/album/01.dsf"))
+        assertEquals("APE", extractAudioFormatBadge("content://doc/123", "Hotel California.ape"))
+        assertEquals("MP3", extractAudioFormatBadge("", "demo.MP3"))
+        assertEquals("", extractAudioFormatBadge("http://example.com/stream", "Live Audio"))
+
+        assertEquals("+3.0 dB", formatEqualizerGainDb(300))
+        assertEquals("0.0 dB", formatEqualizerGainDb(0))
+        assertEquals("-4.5 dB", formatEqualizerGainDb(-450))
+        assertEquals(0.5f, equalizerGainFraction(750, -1500, 1500), 0.001f)
+        assertEquals(-1.0f, equalizerGainFraction(-2000, -1500, 1500), 0.001f)
+
+        assertEquals(LatencyTier.FAST, classifyLatencyTier(120L))
+        assertEquals(LatencyTier.FAST, classifyLatencyTier(299L))
+        assertEquals(LatencyTier.MODERATE, classifyLatencyTier(300L))
+        assertEquals(LatencyTier.MODERATE, classifyLatencyTier(1000L))
+        assertEquals(LatencyTier.SLOW, classifyLatencyTier(1001L))
+        assertEquals(LatencyTier.SLOW, classifyLatencyTier(null))
+
+        assertEquals("TrueHD", highSpecAudioCodecName("audio/true-hd"))
+        assertEquals("DTS-HD", highSpecAudioCodecName("audio/vnd.dts.hd"))
+        assertEquals("DTS", highSpecAudioCodecName("audio/vnd.dts"))
+        assertEquals("E-AC3", highSpecAudioCodecName("audio/eac3-joc"))
+        assertNull(highSpecAudioCodecName("audio/mp4a-latm"))
+
+        val switched = evaluateHighSpecAudioFallback(listOf("DTS", "TrueHD", "DTS"), hasSupportedAudio = true)
+        assertTrue(switched.contains("DTS/TrueHD"))
+        assertTrue(switched.contains("可用音轨"))
+        val videoOnly = evaluateHighSpecAudioFallback(listOf("TrueHD"), hasSupportedAudio = false)
+        assertTrue(videoOnly.contains("TrueHD"))
+        assertTrue(videoOnly.contains("保持画面播放"))
+        assertEquals("", evaluateHighSpecAudioFallback(emptyList(), hasSupportedAudio = true))
+
+        assertEquals("阿在【韩圈｜影视】", cleanSourceTitleForDisplay("🌼阿在【韩圈｜影视】"))
+        assertEquals("阿在【热播丨影视】", cleanSourceTitleForDisplay("☀️阿在【热播丨影视】"))
+        assertEquals("阿在【剧圈丨影视】", cleanSourceTitleForDisplay("⭕阿在【剧圈丨影视】"))
+        assertEquals("全站搜索源", cleanSourceTitleForDisplay("👉🔍｜全站搜索源"))
+        assertEquals("🌟", cleanSourceTitleForDisplay("🌟"))
+        assertEquals("纯中文来源", cleanSourceTitleForDisplay("纯中文来源"))
+    }
 }

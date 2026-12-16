@@ -94,3 +94,25 @@ internal fun liveFallbackCandidates(media: Media, attempted: Set<String>): List<
     else liveRouteEntries(media).filter { (_, episode) ->
         episode.url !in attempted && runCatching { CatalogParser.httpUrl(episode.url) }.isSuccess
     }
+
+/**
+ * 运行期极速多路线自动换线候选（对标影视仓容灾）：
+ * - 放宽上限至最多尝试 8 条线路；
+ * - 支持 HTTP / HTTPS / RTMP / RTSP / RTP·UDP 全协议备用线路；
+ * - 不因同名频道轻微 tvg-id 差异而瘫痪同频道线路自动切换。
+ */
+internal fun liveRuntimeFallbackCandidates(
+    media: Media,
+    attempted: Set<String>,
+    maxAttempts: Int = 8,
+): List<Pair<PlayLine, Episode>> =
+    if (media.domain != "live" || attempted.size >= maxAttempts) emptyList()
+    else liveRouteEntries(media).filter { (_, episode) ->
+        val u = episode.url
+        u.isNotBlank() && u !in attempted && (
+            runCatching { CatalogParser.httpUrl(u) }.isSuccess ||
+                LiveCatchupAndProtocol.isRtmpUrl(u) ||
+                LiveCatchupAndProtocol.isRtspUrl(u) ||
+                LiveCatchupAndProtocol.isMulticastUrl(u)
+            )
+    }

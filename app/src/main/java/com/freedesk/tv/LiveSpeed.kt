@@ -57,15 +57,15 @@ internal object LiveSpeed {
     private data class Response(val code: Int, val url: String, val headers: Map<String, String>,
         val location: String?, val body: ByteArray, val firstByte: Long, val transfer: Long)
 
-    suspend fun measure(url: String, headers: Map<String, String> = emptyMap()): Result =
-        withTimeoutOrNull(5_000) {
+    suspend fun measure(url: String, headers: Map<String, String> = emptyMap(), timeoutMs: Long = 3_500L): Result =
+        withTimeoutOrNull(timeoutMs.coerceIn(1_500L, 5_000L)) {
             try { withContext(Dispatchers.IO) { Result(sample(url, headers)) } }
             catch (cancelled: kotlinx.coroutines.CancellationException) { throw cancelled }
             catch (failure: IllegalArgumentException) { Result(message = "地址或重定向不受支持") }
             catch (failure: ParserException) { Result(message = "无法读取 HLS 播放列表") }
             catch (failure: IOException) { Result(message = failure.message?.takeIf { it.startsWith("HTTP ") } ?: "连接失败或读取超时") }
             catch (failure: IllegalStateException) { Result(message = "播放列表没有可测速的媒体地址") }
-        } ?: Result(message = "超过5秒，已停止")
+        } ?: Result(message = "超过${timeoutMs / 1000.0}秒，已停止")
 
     private suspend fun sample(url: String, headers: Map<String, String>): Sample {
         var current = CatalogParser.httpUrl(url)
@@ -105,7 +105,7 @@ internal object LiveSpeed {
                 else -> error("无媒体地址")
             }
             val next = CatalogParser.httpUrl(child, response.url)
-            forwarded = SourceHttpRedirects.scopedHeaders(response.url, next, response.headers, "GET")
+            forwarded = SourceHttpRedirects.scopedHeaders(response.url, next, response.headers, "GET", allowHttpsDowngrade = true)
             current = next
         }
         error("playlist depth")
@@ -114,7 +114,7 @@ internal object LiveSpeed {
     private suspend fun response(url: String, headers: Map<String, String>, limit: Int, rangeStart: Long?): Response {
         var current = url; var forwarded = headers
         repeat(6) { hop ->
-            val request = Request.Builder().url(current).header("User-Agent", "Freedesk-TV/1.0.0")
+            val request = Request.Builder().url(current).header("User-Agent", "okhttp/4.12.0")
             forwarded.forEach { (name, value) -> request.header(name, value) }
             if (rangeStart != null) {
                 require(rangeStart in 0..Long.MAX_VALUE - (limit - 1))
@@ -124,7 +124,7 @@ internal object LiveSpeed {
             val result = read(request.build(), forwarded, limit, rangeStart)
             if (result.code !in listOf(301, 302, 303, 307, 308)) return result
             require(hop < 5)
-            val next = SourceHttpRedirects.follow(result.url, result.location, result.code, forwarded)
+            val next = SourceHttpRedirects.follow(result.url, result.location, result.code, forwarded, allowHttpsDowngrade = true)
             current = next.url; forwarded = next.headers
         }
         error("redirect depth")

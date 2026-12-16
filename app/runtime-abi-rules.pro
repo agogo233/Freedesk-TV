@@ -30,6 +30,12 @@
 # that are not all visible to the Java call graph. Scope retention to this engine.
 -keep class com.eclipsesource.v8.** { *; }
 
+# Media3 DefaultRenderersFactory discovers and instantiates FfmpegAudioRenderer via reflection
+# when EXTENSION_RENDERER_MODE_ON is enabled; keep the FFmpeg decoder package and JNI hooks intact.
+-keep class androidx.media3.decoder.ffmpeg.** { *; }
+# NextLib Media3 FFmpeg/libdav1d extension uses JNI bindings; preserve classes and native hooks under R8.
+-keep class io.github.anilbeesetti.nextlib.media3ext.** { *; }
+
 # The two QuickJS artifacts provide their own consumer rules; retain those.
 # WebView invokes annotated members from script, outside the Java call graph.
 -keepclassmembers class * {

@@ -63,24 +63,30 @@ private data class BatchSummarySnapshot(val sources: List<Source>, val results: 
         TvAction("恢复批量停用（$undo）", enabled = historyReady && !running && state.batchUndoCount > 0, onClick = model::undoBatchDisable)
         if (phase == SourceBatchHistoryPhase.FAILED) TvAction("重试读取检查记录", onClick = model::retrySourceBatchHistory)
     }
-    Text("「全部运行包预检」自动按运行包去重下载，支持同包一键批量批准；待批准与网络失败不自动停用。", color = Muted, fontSize = 13.sp)
-    when (phase) {
-        SourceBatchHistoryPhase.LOADING -> Text("正在读取来源检查记录…", color = Muted, fontSize = 14.sp)
-        SourceBatchHistoryPhase.FAILED -> Text("读取来源检查记录失败", color = Amber, fontSize = 14.sp)
-        SourceBatchHistoryPhase.READY -> Unit
-    }
-    runtimePreflight?.let { pre ->
-        val pendingCount = pre.groups.sumOf { it.pendingApproveSources.size }
-        val statusText = when {
-            pre.running -> "正在预检运行包 ${pre.completedPackages}/${pre.totalPackages}（去重覆盖 ${pre.totalDynamicSources} 个动态源）…"
-            pre.cancelled -> "运行包预检已取消（已完成 ${pre.completedPackages}/${pre.totalPackages} 个包）"
-            else -> "运行包预检完成：${pre.groups.size} 个包 · 待批准 $pendingCount 个子源"
+    val hasStatus = phase != SourceBatchHistoryPhase.READY || runtimePreflight != null || progress != null
+    if (hasStatus) {
+        TvSurfaceCard(focused = false, modifier = androidx.compose.ui.Modifier.fillMaxWidth(), cornerRadius = 10.dp) {
+            Column(androidx.compose.ui.Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                when (phase) {
+                    SourceBatchHistoryPhase.LOADING -> Text("正在读取来源检查记录…", color = Muted, fontSize = 13.sp)
+                    SourceBatchHistoryPhase.FAILED -> Text("读取来源检查记录失败", color = ErrorText, fontSize = 13.sp)
+                    SourceBatchHistoryPhase.READY -> Unit
+                }
+                runtimePreflight?.let { pre ->
+                    val pendingCount = pre.groups.sumOf { it.pendingApproveSources.size }
+                    val statusText = when {
+                        pre.running -> "正在预检运行包 ${pre.completedPackages}/${pre.totalPackages}（去重覆盖 ${pre.totalDynamicSources} 个动态源）…"
+                        pre.cancelled -> "运行包预检已取消（已完成 ${pre.completedPackages}/${pre.totalPackages} 个包）"
+                        else -> "运行包预检完成：${pre.groups.size} 个包 · 待批准 $pendingCount 个子源"
+                    }
+                    Text(statusText, color = Amber, fontSize = 13.sp)
+                }
+                progress?.let {
+                    val label = if (it.running) "正在检查" else if (it.cancelled) "上次检查已取消或中断" else "检查完成"
+                    val entries = summary?.entries?.takeIf(String::isNotEmpty)?.let { " · $it" }.orEmpty()
+                    Text("$label ${it.completed}/${it.total}$entries", color = Amber, fontSize = 13.sp)
+                }
+            }
         }
-        Text(statusText, color = Amber, fontSize = 14.sp)
-    }
-    progress?.let {
-        val label = if (it.running) "正在检查" else if (it.cancelled) "上次检查已取消或中断" else "检查完成"
-        val entries = summary?.entries?.takeIf(String::isNotEmpty)?.let { " · $it" }.orEmpty()
-        Text("$label ${it.completed}/${it.total}$entries", color = Amber, fontSize = 14.sp)
     }
 }

@@ -90,10 +90,6 @@ private val LibrarySelectionSaver = listSaver<SnapshotStateMap<String, Unit>, St
             withFrameNanos { }
             if (mounted) runCatching { restore.requestFocus() } else runCatching { fallback.requestFocus() }
         } else {
-            sectionList.scrollToItem(sections.indexOf(section))
-            kotlinx.coroutines.withTimeoutOrNull(2500) {
-                snapshotFlow { sectionList.layoutInfo.visibleItemsInfo.any { it.key == section } }.first { it }
-            }
             withFrameNanos { }
             runCatching { fallback.requestFocus() }
         }
@@ -138,54 +134,98 @@ private val LibrarySelectionSaver = listSaver<SnapshotStateMap<String, Unit>, St
             }
         }
     }
-    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        Text("我的", fontSize = 28.sp)
-        LazyRow(Modifier.focusRestorer(), state = sectionList, contentPadding = PaddingValues(8.dp), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(sections, key = { it }) { name -> TvAction(name, if (name == section) Modifier.focusRequester(fallback) else Modifier,
-                glyph = if (name == "继续观看") ActionGlyph.PLAY else actionGlyph(name), selected = section == name) {
-                section = name
+    Column(Modifier.fillMaxSize(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+        ) {
+            Text("我的", color = Ink, fontSize = 26.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold, modifier = Modifier.padding(end = 6.dp))
+            sections.forEach { name ->
+                TvAction(name, if (name == section) Modifier.focusRequester(fallback) else Modifier,
+                    glyph = if (name == "继续观看") ActionGlyph.PLAY else actionGlyph(name), selected = section == name, tabStyle = true, showIcon = true) {
+                    section = name
+                    chosen.clear()
+                }
+            }
+            TvAction(if (sortByName) "名称排序" else "最近排序", categoryChip = true) { sortByName = !sortByName }
+            TvAction(if (batch) "结束管理" else "批量管理", primary = batch, glyph = if (batch) ActionGlyph.CLOSE else ActionGlyph.EDIT, categoryChip = true) {
+                batch = !batch
                 chosen.clear()
-            } }
+            }
         }
-        LazyRow(Modifier.focusRestorer(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(listOf("全部", "影视", "直播", "音乐")) { name -> TvAction(name, selected = domain == name) {
+        LazyRow(Modifier.focusRestorer(), contentPadding = PaddingValues(horizontal = 4.dp, vertical = 2.dp), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            items(libraryDomains, key = { it }, contentType = { "domain-tab" }) { name -> TvAction(name, selected = domain == name, tabStyle = true) {
                 domain = name
                 chosen.clear()
             } }
-            item { TvAction(if (sortByName) "名称排序" else "最近排序") { sortByName = !sortByName } }
-            item { TvAction(if (batch) "结束管理" else "批量管理", glyph = if (batch) ActionGlyph.CLOSE else ActionGlyph.EDIT) {
-                batch = !batch
-                chosen.clear()
-            } }
+            item(key = "library-count", contentType = "badge") { TvBadgePill("共 ${media.size} 项", tint = Muted, modifier = Modifier.padding(start = 6.dp, top = 6.dp)) }
         }
-        if (batch) FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TvAction("全选 ${media.size} 项") {
-                val selection = media.associateBy(keySelector = Media::id, valueTransform = { Unit })
-                Snapshot.withMutableSnapshot {
-                    chosen.clear()
-                    chosen.putAll(selection)
+        if (batch) TvSurfaceCard(focused = false, modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
+            FlowRow(
+                Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+                itemVerticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+            ) {
+                TvBadgePill("已选 ${chosen.size} / ${media.size}", tint = Amber, solidTint = true)
+                TvAction("全选 ${media.size} 项", categoryChip = true) {
+                    val selection = media.associateBy(keySelector = Media::id, valueTransform = { Unit })
+                    Snapshot.withMutableSnapshot {
+                        chosen.clear()
+                        chosen.putAll(selection)
+                    }
                 }
-            }
-            TvAction("删除所选 ${chosen.size} 项", enabled = chosen.isNotEmpty()) {
-                remove(media.filter { it.id in chosen }, chosen.keys)
+                TvAction("删除所选 ${chosen.size} 项", enabled = chosen.isNotEmpty(), primary = chosen.isNotEmpty(), categoryChip = true) {
+                    remove(media.filter { it.id in chosen }, chosen.keys)
+                }
             }
         }
         if (media.isEmpty()) StatusPanel("暂无${section}，可前往影视、直播或音乐添加内容。")
         val display = LocalTvDisplay.current
-        val cardWidth = if (filter == "live") 240f else if (display.denseTv) DENSE_POSTER_MIN_WIDTH else 180f
-        LazyVerticalGrid(GridCells.Adaptive(televisionCardWidth(cardWidth, display.layoutTextScale).dp), Modifier.weight(1f), state = list,
-            contentPadding = PaddingValues(8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            itemsIndexed(media, key = { _, item -> item.id }) { index, item ->
+        val gridColumns = remember(filter, display.layoutTextScale) {
+            if (filter == "live") TvGridColumns(220.dp, 4)
+            else TvGridColumns(televisionCardWidth(156f, display.layoutTextScale).dp, 6)
+        }
+        LazyVerticalGrid(gridColumns, Modifier.weight(1f), state = list,
+            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp), horizontalArrangement = Arrangement.spacedBy(14.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            itemsIndexed(media, key = { _, item -> item.id }, contentType = { _, item -> item.domain }) { index, item ->
                 val history = if (favorites) null else histories[index]
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    MediaCard(item, true, Modifier.fillMaxWidth().then(
-                        if (removalFocus?.targetId == item.id || returnId == item.id) Modifier.focusRequester(restore) else Modifier
-                    ), history = history, poster = true, librarySlotRatio = artworkSlotRatio,
-                        artworkModifier = Modifier.testTag("library-artwork:${item.id}")) { open(item, index) }
-                    if (batch) {
-                        val selected = item.id in chosen
-                        TvAction(if (selected) "已选" else "选择", selected = selected) { open(item, index) }
-                    } else TvAction("管理此项") { managing = item }
+                val isSelectedInBatch = batch && item.id in chosen
+                TvSurfaceCard(focused = false, selected = isSelectedInBatch, modifier = Modifier.fillMaxWidth(), cornerRadius = 14.dp) {
+                    Column(Modifier.fillMaxWidth().padding(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        MediaCard(
+                            item,
+                            true,
+                            Modifier.fillMaxWidth().then(
+                                if (removalFocus?.targetId == item.id || returnId == item.id) Modifier.focusRequester(restore) else Modifier
+                            ),
+                            history = history,
+                            poster = true,
+                            librarySlotRatio = artworkSlotRatio,
+                            uniformHeight = true,
+                            frameless = true,
+                            artworkModifier = Modifier.testTag("library-artwork:${item.id}"),
+                        ) { open(item, index) }
+                        if (batch) {
+                            TvAction(
+                                if (isSelectedInBatch) "已选中" else "选择此项",
+                                Modifier.fillMaxWidth(),
+                                selected = isSelectedInBatch,
+                                showIcon = isSelectedInBatch,
+                                glyph = ActionGlyph.CHECK,
+                                uiScale = 0.88f,
+                            ) { open(item, index) }
+                        } else {
+                            TvAction(
+                                "管理此项",
+                                Modifier.fillMaxWidth(),
+                                showIcon = false,
+                                uiScale = 0.88f,
+                            ) { managing = item }
+                        }
+                    }
                 }
             }
         }
@@ -193,17 +233,21 @@ private val LibrarySelectionSaver = listSaver<SnapshotStateMap<String, Unit>, St
     managing?.let { item ->
         val cancel = remember { FocusRequester() }
         TvDialog({ managing = null }) {
-            Column(Modifier.widthIn(max = 640.dp).background(Raised).padding(24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(item.title, fontSize = 24.sp)
-                TvAction("打开") { managing = null; open(item, media.indexOfFirst { it.id == item.id }) }
-                TvAction("定位来源") { managing = null; model.locateSource(item) }
-                TvAction("重新搜索") { managing = null; model.relinkSearch(item.title) }
-                TvAction(if (section == "收藏") "移除收藏" else "删除记录") { remove(listOf(item), setOf(item.id)) }
-                TvAction("取消", Modifier.focusRequester(cancel)) { managing = null }
+            TvGlassDialogSurface(Modifier.widthIn(max = 560.dp)) {
+                Column(Modifier.fillMaxWidth().padding(24.dp).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text(item.title, color = Ink, fontSize = 24.sp, fontWeight = androidx.compose.ui.text.font.FontWeight.SemiBold)
+                    TvAction("打开", Modifier.fillMaxWidth(), primary = true) { managing = null; open(item, media.indexOfFirst { it.id == item.id }) }
+                    TvAction("定位来源", Modifier.fillMaxWidth()) { managing = null; model.locateSource(item) }
+                    TvAction("重新搜索", Modifier.fillMaxWidth()) { managing = null; model.relinkSearch(item.title) }
+                    TvAction(if (section == "收藏") "移除收藏" else "删除记录", Modifier.fillMaxWidth()) { remove(listOf(item), setOf(item.id)) }
+                    TvAction("取消", Modifier.fillMaxWidth().focusRequester(cancel)) { managing = null }
+                }
             }
         }
         LaunchedEffect(Unit) { cancel.requestFocus() }
     }
 }
+
+private val libraryDomains = listOf("全部", "影视", "直播", "音乐")
 
 private fun myDomain(tab: String) = when (tab) { "影视" -> "vod"; "直播" -> "live"; "音乐" -> "music"; else -> "" }

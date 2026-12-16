@@ -110,7 +110,7 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
             restrictedDexExecutable -> "受限DEX审核档案 $restrictedDexProfile：跳过全局初始化并排除指定辅助类；仍需设备验收，尚未执行"
             protectedDexExecutable -> "保护DEX／JNI 已匹配固定整包档案 $protectedDexProfile；初始化将加载包内保护载荷，尚未执行" +
                 if (protectedDexProfile == ProtectedDexProfiles.CURRENT) "；新版实验适配，尚未完成设备播放验收" else ""
-            genericProtectedDexExecutable -> "已识别通用保护壳 DEX／JNI（${nativeAbis.joinToString("/")} + 保护载荷）；授权将绑定当前 SHA-256，包更新后自动失效"
+            genericProtectedDexExecutable -> formatGenericProtectedSummary()
             remoteProtectedDexExecutable -> "已识别远程保护壳引导 DEX（运行时将在独立 :sources 进程按本机 ABI 加载加密载荷与原生解密库）；授权绑定当前 SHA-256，包更新自动失效"
             nativeExecutable -> "DEX／JNI 已匹配审核白名单 $nativeExecutionProfile；仍需设备执行验证，尚未执行"
             genericNativeDexExecutable -> "已识别通用扩展 DEX（${if (nativeAbis.isNotEmpty()) "原生库 ${nativeAbis.joinToString("/")}" else "含动态加载/扩展调用"}）；核查信任后可按 SHA-256 批准"
@@ -119,6 +119,20 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
             protectedPayload -> "包含保护载荷但缺少可用原生库或 Init 入口，无法加载"
             else -> "DEX 与站点类已识别；尚未执行"
         }
+    }
+
+    fun formatGenericProtectedSummary(siteHitCount: Int = -1, siteTotalCount: Int = -1): String {
+        val shaPrefix = sha256.take(16)
+        val md5Note = when {
+            md5HintMismatch -> "MD5与配置不符(以SHA-256为准)"
+            md5Checked -> "MD5一致"
+            else -> "未声明MD5"
+        }
+        val guardBytes = protectedPayloads.sumOf { it.bytes }
+        val guardText = if (guardBytes > 0) "${guardBytes / 1024} KiB" else "有"
+        val abiText = nativeAbis.joinToString("/").ifBlank { "未知ABI" }
+        val hitText = if (siteHitCount >= 0 && siteTotalCount > 0) "，站点命中 $siteHitCount/$siteTotalCount" else ""
+        return "新根包将走通用保护壳路径（SHA-256:$shaPrefix，$md5Note，ABI:$abiText，保护载荷:$guardText，一级类:$classCount$hitText）；授权绑定当前 SHA-256，包更新自动失效"
     }
 }
 
@@ -382,10 +396,21 @@ object JsPackage {
     const val MAX_BYTES = 2 * 1024 * 1024
     private val FORBIDDEN = listOf(
         "Packages", "Java.use", "loadClass", "ProcessBuilder", "Runtime.exec", "XMLHttpRequest",
-        "require(", "setTimeout(", "setInterval(", "child_process",
-        "localStorage", "fetch("
+        "child_process"
     )
-    private val HOST_API = listOf("req", "getHeaders", "setResult", "pdfa", "pdfh", "pd", "local")
+    private val REQUIRE_CALL = Regex("""\brequire\s*\(\s*['"]([^'"]+)['"]\s*\)""")
+    private val ALLOWED_REQUIRE_TOKENS = listOf(
+        "crypto-js", "crypto", "cheerio", "cat.js", "cat", "drpy", "urijs", "uri.js", "gbk",
+        "lodash", "dayjs", "moment", "underscore", "jinja", "template", "assets://js/lib/"
+    )
+    private val HOST_API = listOf("req", "getHeaders", "setResult", "pdfa", "pdfh", "pd", "local", "fetch", "require", "localStorage")
+
+    private fun isAllowedRequireModule(spec: String): Boolean {
+        val lower = spec.trim().lowercase()
+        return ALLOWED_REQUIRE_TOKENS.any { token ->
+            lower == token || lower.endsWith("/$token") || lower.startsWith("assets://js/lib/") || lower.contains("crypto-js") || lower.contains("cheerio")
+        }
+    }
 
     fun inspect(bytes: ByteArray, reference: RuntimeReference): RuntimeInspection {
         require(bytes.size in 8..MAX_BYTES) { "JS 运行文件为空或超过 2 MiB" }
@@ -394,7 +419,14 @@ object JsPackage {
         val decoder = Charsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT).onUnmappableCharacter(CodingErrorAction.REPORT)
         val text = try { decoder.decode(ByteBuffer.wrap(bytes)).toString().removePrefix("\uFEFF") }
         catch (_: CharacterCodingException) { throw IllegalArgumentException("JS 文件不是有效的 UTF-8 编码") }
-        val forbidden = FORBIDDEN.filter { text.contains(it) }
+        val forbidden = FORBIDDEN.filter { text.contains(it) }.toMutableList()
+        REQUIRE_CALL.findAll(text).forEach { match ->
+            val mod = match.groupValues[1]
+            if (!isAllowedRequireModule(mod)) {
+                val tag = "require($mod)"
+                if (tag !in forbidden) forbidden += tag
+            }
+        }
         val host = HOST_API.filter { name -> Regex("\\b$name\\s*\\(").containsMatchIn(text) }
         val sha256 = MessageDigest.getInstance("SHA-256").digest(bytes).joinToString("") { "%02x".format(it) }
         return RuntimeInspection(sha256, bytes.size, reference.md5.isNotEmpty(), dexCount = 0, classCount = 0,

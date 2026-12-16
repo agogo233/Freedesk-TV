@@ -101,6 +101,10 @@ internal class WebViewSniffer(private val context: Context) : AutoCloseable {
                         if (!active.get() || found.get() != null) return emptyResponse()
                         val url = request.url.toString()
                         if (request.isForMainFrame) { headerContext.observeMainFrame(url); count("main") }
+                        else if (NetworkRulesStore.isAdHost(request.url.host)) {
+                            count("adBlocked")
+                            return emptyResponse()
+                        }
                         val extension = url.substringBefore('?').substringAfterLast('/').substringAfterLast('.', "").lowercase().take(6)
                         count("req"); count("ext:${extension.ifBlank { "none" }}")
                         val mime = DrpyPdf.mimeOf(url)

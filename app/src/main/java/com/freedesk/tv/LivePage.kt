@@ -2,6 +2,7 @@ package com.freedesk.tv
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -27,6 +28,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -45,6 +47,8 @@ import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
+
+private val LiveProgrammeDateFormatter: DateTimeFormatter = DateTimeFormatter.ofPattern("MM-dd HH:mm")
 
 private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
     save = { row -> row?.let { listOf(it.channel, it.start, it.title) }.orEmpty() },
@@ -94,7 +98,8 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
     val epgAddressFocus = remember { FocusRequester() }; val epgRefreshFocus = remember { FocusRequester() }; val epgDateFocus = remember { FocusRequester() }
     var focusRegion by rememberSaveable(sourceScope, state.liveAnchor) { mutableStateOf("channel") }
     var handledFullscreenReturn by rememberSaveable { mutableIntStateOf(fullscreenReturnRevision) }
-    var userNavigating by remember { mutableStateOf(false) }
+    // 非 Snapshot 布尔数组引用：避免 KeyDown/KeyUp 每次按键触发 873 行三栏 LivePage 整页重组
+    val navFlag = remember { booleanArrayOf(false) }
     val channelList = rememberLazyListState()
     val sourceList = rememberLazyListState()
     val groupList = rememberLazyListState()
@@ -405,14 +410,30 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
     }
     BackHandler(guideSettings, ::closeGuideSettings)
     @Composable fun previewPanel(modifier: Modifier, maxPreviewWidth: Dp = Dp.Infinity) {
-        Column(modifier, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text(channel?.title ?: "暂无频道", fontSize = 24.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        TvSurfaceCard(focused = false, modifier = modifier, cornerRadius = 14.dp) {
+            Column(Modifier.fillMaxWidth().padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(channel?.title ?: "暂无频道", Modifier.weight(1f), fontSize = 22.sp, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    if (channel != null && channel.remark.isNotBlank()) {
+                        Text(
+                            channel.remark,
+                            Modifier.background(SelectedSurface, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
+                            color = Amber,
+                            fontSize = 13.sp,
+                            maxLines = 1,
+                        )
+                    }
+                }
                 Box(Modifier.align(Alignment.CenterHorizontally).widthIn(max = maxPreviewWidth).fillMaxWidth()
-                    .aspectRatio(16f / 9).clip(RoundedCornerShape(12.dp)).background(Color.Black), contentAlignment = Alignment.Center) {
+                    .aspectRatio(16f / 9).clip(RoundedCornerShape(12.dp)).background(Color.Black)
+                    .border(1.dp, SubtleOutline, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
                     if (controller != null && channel?.id == playingId) key(compatibilityOutput) { AndroidView(
                         factory = { context -> videoPlayerView(context, compatibilityOutput).apply { useController = false; isFocusable = false; descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS; player = controller } },
                         modifier = Modifier.fillMaxSize(), update = { it.player = controller }, onRelease = { it.player = null }) }
-                    else Text("确认频道开始预览", color = Muted)
+                    else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        ActionIcon(ActionGlyph.LIVE, Muted, Modifier.size(32.dp))
+                        Text("确认左侧频道开始预览", color = Muted, fontSize = 15.sp)
+                    }
                 }
                 val route = routing?.takeIf { it.channelId == channel?.id }
                 val lineIndex = route?.lines?.indexOfFirst { it.current } ?: -1
@@ -421,58 +442,172 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                     if (route?.locked == true) "手动锁定" else route?.strategy?.label,
                     "线路 ${lineIndex + 1}", line?.height?.takeIf { it > 0 }?.let { "${it}p" }
                 ).joinToString(" · ")
+                val previewIsError = playerError.isNotBlank()
+                val previewReady = !previewIsError && channel?.id == playingId && playbackState == Player.STATE_READY
                 val previewMessage = playerError.ifBlank { when {
                     pendingPreviewId.isNotBlank() -> "正在解析频道…"
                     channel?.id == playingId && playbackState == Player.STATE_BUFFERING -> route?.message?.takeIf { it.startsWith("正在恢复") } ?: "正在连接频道…"
                     channel?.id == playingId && playbackState == Player.STATE_IDLE -> route?.message.orEmpty()
-                    channel?.id == playingId && playbackState == Player.STATE_READY -> routeLabel.ifBlank { "频道已就绪" }
+                    previewReady -> routeLabel.ifBlank { "频道已就绪 · 确认进入全屏" }
                     else -> ""
                 } }
-                if (previewMessage.isNotBlank()) Text(previewMessage, color = Muted, fontSize = 15.sp, maxLines = 2)
+                if (previewMessage.isNotBlank()) {
+                    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Box(Modifier.size(8.dp).clip(RoundedCornerShape(4.dp)).background(when {
+                            previewIsError -> ErrorText
+                            previewReady -> Success
+                            else -> Amber
+                        }))
+                        Text(previewMessage, color = if (previewIsError) ErrorText else Muted, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                    }
+                }
                 FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     TvAction("进入全屏", Modifier.widthIn(min = 148.dp).focusRequester(previewFocus).onFocusChanged {
-                        if (it.isFocused && userNavigating) { focusRegion = "preview"; lastPreviewAction = "preview" }
+                        if (it.isFocused && navFlag[0]) { focusRegion = "preview"; lastPreviewAction = "preview" }
                     }.then(if (channels.isNotEmpty()) sideways(channelFocus, Key.DirectionLeft) else Modifier)
                         .then(if (channel != null) sideways(if (guideSettings) programmeFocus else speedFocus, Key.DirectionRight) else Modifier), enabled = channel != null, primary = true) {
                         channel?.let(::enterFullscreen)
                     }
                     if (channel != null) TvAction("线路", Modifier.widthIn(min = 128.dp).focusRequester(speedFocus).onFocusChanged {
-                        if (it.isFocused && userNavigating) { focusRegion = "speed"; lastPreviewAction = "speed" }
+                        if (it.isFocused && navFlag[0]) { focusRegion = "speed"; lastPreviewAction = "speed" }
                     }.then(sideways(previewFocus, Key.DirectionLeft)).then(sideways(programmeFocus, Key.DirectionRight))) {
                         focusRegion = "speed"; lastPreviewAction = "speed"; speedOpen = true
                     }
                 }
             }
+        }
     }
-    Column(Modifier.onPreviewKeyEvent { userNavigating = it.type == KeyEventType.KeyDown; false }, verticalArrangement = Arrangement.spacedBy(12.dp)) {
-        FlowRow(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text("直播", if (largeText) Modifier.fillMaxWidth() else Modifier.weight(1f).align(Alignment.CenterVertically), fontSize = 28.sp)
+    Column(Modifier.fillMaxSize().onPreviewKeyEvent { navFlag[0] = it.type == KeyEventType.KeyDown; false }, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        FlowRow(
+            Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+            itemVerticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text("直播", if (largeText) Modifier.fillMaxWidth() else Modifier.weight(1f), fontSize = 26.sp, fontWeight = FontWeight.SemiBold, color = Ink)
           if (sources.isNotEmpty()) TvAction("播放源", Modifier
               .then(if (!sourceChoicesVisible) Modifier.focusRequester(firstAction).focusRequester(sourceFocus) else Modifier)
-              .onFocusChanged { if (it.isFocused && userNavigating) focusRegion = "source" }) {
+              .onFocusChanged { if (it.isFocused && navFlag[0]) focusRegion = "source" },
+              primary = state.selectedSource.isBlank()) {
               if (state.selectedSource.isNotBlank()) sourcesExpanded = !sourcesExpanded
               else scope.launch { focus(sourceFocus, "source") }
           }
-          TvAction("预约列表", Modifier.focusRequester(remindersFocus).onFocusChanged { if (it.isFocused && userNavigating) focusRegion = "reminders" }) { focusRegion = "reminders"; reminderError = ""; remindersOpen = true }
+          TvAction("预约列表", Modifier.focusRequester(remindersFocus).onFocusChanged { if (it.isFocused && navFlag[0]) focusRegion = "reminders" }) { focusRegion = "reminders"; reminderError = ""; remindersOpen = true }
         }
-        if (sourceChoicesVisible) Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-          if (sources.isEmpty()) TvAction("添加直播来源", Modifier.weight(1f).focusRequester(firstAction)) { model.page("来源") }
-          else
-          LazyRow(Modifier.weight(1f).then(if (state.selectedSource.isNotBlank()) sideways(groupFocus, Key.DirectionDown) else Modifier), state = sourceList, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(sources, key = { it.id }) { source -> TvAction(source.name,
+        if (sourceChoicesVisible && state.selectedSource.isNotBlank()) Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+          LazyRow(Modifier.weight(1f).then(sideways(groupFocus, Key.DirectionDown)), state = sourceList, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(sources, key = { it.id }) { source -> TvAction(cleanSourceTitleForDisplay(source.name),
                 (if (source == sources.first()) Modifier.focusRequester(firstAction) else Modifier)
                     .then(if (source.id == focusSource?.id) Modifier.focusRequester(sourceFocus) else Modifier)
-                    .onFocusChanged { if (it.isFocused && userNavigating) { hoveredSourceId = source.id; hoveredSourceIndex = sources.indexOf(source); focusRegion = "source" } }, state.selectedSource == source.id) {
-                        if (state.selectedSource != source.id) { focusRegion = "channel"; sourcesExpanded = false; model.browse(source) }
-                        else { focusRegion = "channel"; sourcesExpanded = false; scope.launch { focus(channelFocus, "channel") } }
-                    } }
+                    .onFocusChanged { if (it.isFocused && navFlag[0]) { hoveredSourceId = source.id; hoveredSourceIndex = sources.indexOf(source); focusRegion = "source" } },
+                selected = state.selectedSource == source.id,
+                tabStyle = true) {
+                    if (state.selectedSource != source.id) { focusRegion = "channel"; sourcesExpanded = false; model.browse(source) }
+                    else { focusRegion = "channel"; sourcesExpanded = false; scope.launch { focus(channelFocus, "channel") } }
+                } }
           }
           // 直播地址常带短时效令牌：播放失败时可在这里直接重抓，不必删除仓库重新导入。
-          if (state.selectedSource.isNotBlank()) TvAction("重新抓取") {
+          TvAction("重新抓取") {
               sources.firstOrNull { it.id == state.selectedSource }?.let { model.browse(it, refresh = true) }
           }
         }
-        if (state.selectedSource.isBlank()) Text("选择直播来源后显示频道", color = Muted)
+        if (state.selectedSource.isBlank()) {
+            BoxWithConstraints(Modifier.weight(1f).fillMaxWidth()) {
+                val twoPane = sources.isNotEmpty() && maxWidth >= 720.dp && !largeText
+                if (twoPane) {
+                    Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(18.dp)) {
+                        TvSurfaceCard(focused = false, modifier = Modifier.width(276.dp).fillMaxHeight(), cornerRadius = 16.dp) {
+                            Column(Modifier.fillMaxSize().padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Text("直播来源", color = Ink, fontSize = 19.sp, fontWeight = FontWeight.SemiBold)
+                                    TvBadgePill("${sources.size}", tint = Amber, solidTint = true)
+                                }
+                                LazyColumn(Modifier.weight(1f), state = sourceList, verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    items(sources, key = { it.id }) { source ->
+                                        TvAction(
+                                            cleanSourceTitleForDisplay(source.name),
+                                            Modifier.fillMaxWidth()
+                                                .then(if (source == sources.first()) Modifier.focusRequester(firstAction) else Modifier)
+                                                .then(if (source.id == focusSource?.id) Modifier.focusRequester(sourceFocus) else Modifier)
+                                                .onFocusChanged {
+                                                    if (it.isFocused && navFlag[0]) {
+                                                        hoveredSourceId = source.id; hoveredSourceIndex = sources.indexOf(source); focusRegion = "source"
+                                                    }
+                                                },
+                                            selected = state.selectedSource == source.id,
+                                            glyph = ActionGlyph.LIVE,
+                                            listRow = true,
+                                            contentAlignment = Alignment.CenterStart,
+                                        ) {
+                                            focusRegion = "channel"; sourcesExpanded = false; model.browse(source)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        TvSurfaceCard(focused = false, modifier = Modifier.weight(1f).fillMaxHeight(), cornerRadius = 16.dp) {
+                            Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(14.dp),
+                                ) {
+                                    Box(
+                                        Modifier.size(64.dp).clip(RoundedCornerShape(18.dp)).background(SelectedSurface),
+                                        contentAlignment = Alignment.Center,
+                                    ) {
+                                        ActionIcon(ActionGlyph.LIVE, Amber, Modifier.size(34.dp))
+                                    }
+                                    Text("请选择左侧直播来源开始观看", color = Ink, fontSize = 22.sp, fontWeight = FontWeight.SemiBold)
+                                    Text(
+                                        "当前已启用 ${sources.size} 个直播来源 · 支持 M3U / TXT 多线路自动测速、实时预览与 XMLTV 节目单预约。",
+                                        color = Muted,
+                                        fontSize = 15.sp,
+                                    )
+                                    TvAction("打开首个直播源", primary = true, glyph = ActionGlyph.PLAY) {
+                                        sources.firstOrNull()?.let { focusRegion = "channel"; sourcesExpanded = false; model.browse(it) }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    TvSurfaceCard(focused = false, modifier = Modifier.fillMaxSize(), cornerRadius = 16.dp) {
+                        Box(Modifier.fillMaxSize().padding(28.dp), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(14.dp),
+                            ) {
+                                Box(
+                                    Modifier.size(64.dp).clip(RoundedCornerShape(18.dp)).background(SelectedSurface),
+                                    contentAlignment = Alignment.Center,
+                                ) {
+                                    ActionIcon(ActionGlyph.LIVE, Amber, Modifier.size(34.dp))
+                                }
+                                Text(
+                                    if (sources.isEmpty()) "尚未导入直播源" else "请选择直播来源开始观看",
+                                    color = Ink,
+                                    fontSize = 22.sp,
+                                    fontWeight = FontWeight.SemiBold,
+                                )
+                                Text(
+                                    if (sources.isEmpty()) "支持 M3U / TXT 直播列表与 XMLTV 节目单，可在「来源」页通过链接或手机扫码导入。"
+                                    else "当前已启用 ${sources.size} 个直播来源；确认后将展开频道分组、实时预览与节目单。",
+                                    color = Muted,
+                                    fontSize = 15.sp,
+                                )
+                                if (sources.isNotEmpty()) {
+                                    TvAction("打开首个直播源", Modifier.focusRequester(firstAction), primary = true, glyph = ActionGlyph.PLAY) {
+                                        sources.firstOrNull()?.let { focusRegion = "channel"; sourcesExpanded = false; model.browse(it) }
+                                    }
+                                } else {
+                                    TvAction("导入直播源", Modifier.focusRequester(firstAction), primary = true, glyph = ActionGlyph.IMPORT) { model.page("来源") }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         else BoxWithConstraints(Modifier.weight(1f)) {
             val showGuideColumn = !largeText && maxWidth >= 760.dp
             val stacked = !showGuideColumn && maxHeight >= 280.dp && (maxWidth < 520.dp || largeText && maxWidth < 720.dp)
@@ -487,21 +622,25 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
             val previewHeight = maxHeight - guideY
             val maxPreviewWidth = if (stacked) previewHeight * 8f / 9f else Dp.Infinity
             Box(Modifier.fillMaxSize()) {
-                Column(Modifier.size(channelWidth, channelHeight).background(Surface, RoundedCornerShape(12.dp)).padding(10.dp),
+                TvSurfaceCard(focused = false, modifier = Modifier.size(channelWidth, channelHeight), cornerRadius = 14.dp) {
+                Column(Modifier.fillMaxSize().padding(12.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Text("频道 · ${channels.size}", fontSize = 22.sp)
+                    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("频道", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink)
+                        Text("${channels.size}", Modifier.background(SelectedSurface, RoundedCornerShape(8.dp)).padding(horizontal = 8.dp, vertical = 2.dp), color = Amber, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                    }
                     fun hoverGroup(name: String, favorites: Boolean = false) {
                         hoveredGroup = name; hoveredFavoriteFilter = favorites; focusRegion = "group"
                     }
                     LazyRow(Modifier.then(if (sources.isNotEmpty()) sideways(sourceFocus, Key.DirectionUp) else Modifier).then(if (channels.isNotEmpty()) sideways(channelFocus, Key.DirectionDown) else Modifier), state = groupList, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         item { TvAction("全部", Modifier.then(if (focusGroup.isBlank() && !hoveredFavoriteFilter) Modifier.focusRequester(groupFocus) else Modifier)
-                            .onFocusChanged { if (it.isFocused && userNavigating) hoverGroup("") }, selected = group.isBlank() && !onlyFavorites,
+                            .onFocusChanged { if (it.isFocused && navFlag[0]) hoverGroup("") }, selected = group.isBlank() && !onlyFavorites,
                             showIcon = false, categoryChip = true, focusBorder = FocusOutline) { group = ""; onlyFavorites = false; hoverGroup("") } }
                         if (showFavoriteFilter) item { TvAction("收藏", Modifier.then(if (hoveredFavoriteFilter) Modifier.focusRequester(groupFocus) else Modifier)
-                            .onFocusChanged { if (it.isFocused && userNavigating) hoverGroup("", favorites = true) }, selected = onlyFavorites,
+                            .onFocusChanged { if (it.isFocused && navFlag[0]) hoverGroup("", favorites = true) }, selected = onlyFavorites,
                             showIcon = false, categoryChip = true, focusBorder = FocusOutline) { group = ""; onlyFavorites = true; hoverGroup("", favorites = true) } }
                         items(groups) { name -> TvAction(name, Modifier.then(if (focusGroup == name && !hoveredFavoriteFilter) Modifier.focusRequester(groupFocus) else Modifier)
-                            .onFocusChanged { if (it.isFocused && userNavigating) hoverGroup(name) }, selected = group == name && !onlyFavorites,
+                            .onFocusChanged { if (it.isFocused && navFlag[0]) hoverGroup(name) }, selected = group == name && !onlyFavorites,
                             showIcon = false, categoryChip = true, focusBorder = FocusOutline) {
                             group = name; onlyFavorites = false; hoverGroup(name)
                             if (channel?.remark?.ifBlank { "默认分组" } != name && controller?.currentMediaItem?.mediaMetadata?.extras?.getString("domain") == "live") controller.pause()
@@ -520,22 +659,23 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                                 .then(if (index == 0) sideways(groupFocus, Key.DirectionUp) else Modifier)
                                 .onPreviewKeyEvent { event ->
                                     event.type == KeyEventType.KeyDown && event.key in listOf(Key.DirectionCenter, Key.Enter) && event.nativeKeyEvent.repeatCount > 0
-                                }.onFocusChanged { if (it.isFocused && userNavigating) { hoveredChannelId = item.id; hoveredChannelIndex = index; focusRegion = "channel" } },
+                                }.onFocusChanged { if (it.isFocused && navFlag[0]) { hoveredChannelId = item.id; hoveredChannelIndex = index; focusRegion = "channel" } },
                             selected = item.id == playingId,
                             endLabel = status.takeUnless { largeText }, supportingText = if (largeText) status else "",
                             showIcon = false, contentAlignment = Alignment.CenterStart, focusBorder = FocusOutline, listRow = true) { confirmChannel(item) }
                         }
                     }
                 }
+                }
                 if (showGuideColumn) previewPanel(Modifier.offset(x = channelWidth + paneGap).width(middleWidth)
                     .heightIn(max = previewHeight).verticalScroll(rememberScrollState()))
                 val backToPreview = if (!guideSettings && lastPreviewAction == "speed" && channel != null) speedFocus else previewFocus
                 Column(Modifier.offset(x = guideX, y = guideY).width(guideWidth).height(previewHeight)
                     .then(if (showGuideColumn && channel != null) sideways(backToPreview, Key.DirectionLeft) else Modifier), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                  if (!guideSettings) Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())
-                      .background(Surface, TvPanelShape).padding(12.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                  if (!guideSettings) TvSurfaceCard(focused = false, modifier = Modifier.fillMaxSize(), cornerRadius = 14.dp) {
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     if (!showGuideColumn) previewPanel(Modifier.fillMaxWidth(), maxPreviewWidth)
-                    Text("节目单", fontSize = 22.sp)
+                    Text("节目单", fontSize = 20.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                     if (showGuideColumn) {
                         val summary = remember(schedule, now) {
                             val current = schedule.firstOrNull { it.current(now) }
@@ -543,36 +683,52 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                             listOfNotNull(current) + upcoming
                         }
                         summary.forEachIndexed { index, programme ->
-                            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            val isCurrent = programme.current(now)
+                            val progProgress = if (isCurrent && programme.end > programme.start) {
+                                watchProgress(now - programme.start, programme.end - programme.start)
+                            } else null
+                            Column(
+                                Modifier.fillMaxWidth()
+                                    .clip(RoundedCornerShape(10.dp))
+                                    .background(if (isCurrent) SelectedSurface else Color.Transparent)
+                                    .padding(horizontal = if (isCurrent) 10.dp else 2.dp, vertical = if (isCurrent) 8.dp else 4.dp),
+                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                            ) {
                                 val label = when {
-                                    programme.current(now) -> "正在播"
+                                    isCurrent -> "正在播"
                                     index == 0 || index == 1 && summary[0].current(now) -> "接下来"
                                     else -> ""
                                 }
-                                if (label.isNotBlank()) Text(label, Modifier.background(Raised, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 3.dp),
-                                    color = if (label == "正在播") Amber else Muted, fontSize = 14.sp)
-                                Text(programme.title, color = Ink, fontSize = 18.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                                if (label.isNotBlank()) Text(label, Modifier.background(if (isCurrent) Amber.copy(alpha = 0.20f) else Raised, RoundedCornerShape(6.dp)).padding(horizontal = 8.dp, vertical = 2.dp),
+                                    color = if (isCurrent) Amber else Muted, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                                Text(programme.title, color = Ink, fontSize = 17.sp, fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                 val start = Instant.ofEpochMilli(programme.start)
                                 val end = Instant.ofEpochMilli(programme.end)
                                 val sameDay = start.atZone(programmeZone).toLocalDate() == end.atZone(programmeZone).toLocalDate()
                                 val times = if (sameDay) "${summaryTime.format(start)} – ${summaryTime.format(end)}"
                                     else "${programmeTime(programme.start, programmeZone)} – ${programmeTime(programme.end, programmeZone)}"
-                                Text(times, color = Muted, fontSize = 14.sp)
+                                Text(times, color = Muted, fontSize = 13.sp)
+                                if (progProgress != null) {
+                                    Box(Modifier.fillMaxWidth().height(3.5.dp).clip(RoundedCornerShape(2.dp)).background(ControlOutline.copy(alpha = 0.65f))) {
+                                        Box(Modifier.fillMaxWidth(progProgress.coerceAtLeast(0.03f)).fillMaxHeight().background(Amber))
+                                    }
+                                }
                             }
                         }
                         if (summary.isEmpty()) Text(if (state.epgRefreshing) "正在读取节目单…" else "暂无节目", color = Muted, fontSize = 15.sp)
                     }
                     TvAction("查看节目单", Modifier.fillMaxWidth().focusRequester(programmeFocus)
                         .then(if (!showGuideColumn && channel != null) sideways(backToPreview, Key.DirectionLeft) else Modifier)
-                        .onFocusChanged { if (it.isFocused && userNavigating) focusRegion = "programme" }, enabled = channel != null,
-                        contentAlignment = Alignment.CenterStart, focusBorder = FocusOutline, listRow = true) { guideOpen = true }
+                        .onFocusChanged { if (it.isFocused && navFlag[0]) focusRegion = "programme" }, enabled = channel != null,
+                        contentAlignment = Alignment.CenterStart, focusBorder = FocusOutline) { guideOpen = true }
                     TvAction("节目单设置", Modifier.fillMaxWidth().focusRequester(guideSettingsFocus).onFocusChanged {
-                        if (it.isFocused && userNavigating) focusRegion = "guideSettings"
+                        if (it.isFocused && navFlag[0]) focusRegion = "guideSettings"
                     }) {
                         guideSettings = true; focusRegion = "address"
                         scope.launch { focus(epgAddressFocus, "address") }
                     }
                     channel?.let { item -> TvAction(if (item.id in favoriteIds) "取消收藏频道" else "收藏频道", Modifier.fillMaxWidth()) { model.favorite(item) } }
+                  }
                   } else
                   LazyColumn(Modifier.fillMaxSize(), state = programmeList, verticalArrangement = Arrangement.spacedBy(7.dp)) {
                     item("title") {
@@ -582,25 +738,25 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                         }
                     }
                     item("status") { Text("${state.epgMessage}\n时区：${programmeZone.id}", fontSize = 16.sp, color = Muted) }
-                    item("address") { TvAction("节目单地址", Modifier.focusRequester(epgAddressFocus).then(if (shown.isEmpty()) Modifier.focusRequester(programmeFocus) else Modifier).onFocusChanged { if (it.isFocused && userNavigating) focusRegion = "address" }) { focusRegion = "address"; input = true } }
-                    if (state.epgUrl.isNotBlank()) item("refresh") { TvAction("刷新节目单", Modifier.focusRequester(epgRefreshFocus).onFocusChanged { if (it.isFocused && userNavigating) focusRegion = "refresh" }) { focusRegion = "refresh"; model.refreshEpg() } }
-                    if (channel != null && state.epg != null) item("mapping") { TvAction(if (manualId.isBlank()) "匹配频道" else "匹配频道 · 手动", Modifier.focusRequester(mappingFocus).onFocusChanged { if (it.isFocused && userNavigating) focusRegion = "mapping" }) { focusRegion = "mapping"; mappingOpen = true } }
-                    if (calendar.day != null) item("date") { ProgrammeDateSelector(calendar, programmeZone, Modifier.focusRequester(epgDateFocus).onFocusChanged { if (it.isFocused && userNavigating) { focusRegion = "date"; listRestored = true } }, onOpen = { userNavigating = false; focusRegion = "date"; listRestored = true }) { dateText = it.toString(); savedProgramme = null } }
+                    item("address") { TvAction("节目单地址", Modifier.focusRequester(epgAddressFocus).then(if (shown.isEmpty()) Modifier.focusRequester(programmeFocus) else Modifier).onFocusChanged { if (it.isFocused && navFlag[0]) focusRegion = "address" }) { focusRegion = "address"; input = true } }
+                    if (state.epgUrl.isNotBlank()) item("refresh") { TvAction("刷新节目单", Modifier.focusRequester(epgRefreshFocus).onFocusChanged { if (it.isFocused && navFlag[0]) focusRegion = "refresh" }) { focusRegion = "refresh"; model.refreshEpg() } }
+                    if (channel != null && state.epg != null) item("mapping") { TvAction(if (manualId.isBlank()) "匹配频道" else "匹配频道 · 手动", Modifier.focusRequester(mappingFocus).onFocusChanged { if (it.isFocused && navFlag[0]) focusRegion = "mapping" }) { focusRegion = "mapping"; mappingOpen = true } }
+                    if (calendar.day != null) item("date") { ProgrammeDateSelector(calendar, programmeZone, Modifier.focusRequester(epgDateFocus).onFocusChanged { if (it.isFocused && navFlag[0]) { focusRegion = "date"; listRestored = true } }, onOpen = { navFlag[0] = false; focusRegion = "date"; listRestored = true }) { dateText = it.toString(); savedProgramme = null } }
                     if (shown.isEmpty()) item("empty") { Text(when {
                         manualId.isNotBlank() -> "手动匹配的频道暂无节目，可重新匹配"
                         channel?.liveIdentityConflict == true -> "同名线路的节目单标识冲突，请手动匹配频道"
                         channel != null && (state.epg?.matchingChannels(channel)?.size ?: 0) > 1 -> "频道名称匹配不唯一，请选择匹配频道"
                         else -> "暂无匹配节目，频道仍可播放"
                     }, color = Muted) }
-                        items(shown, key = { stableId(it.channel, it.start.toString(), it.title, it.end.toString(), it.description) }) { programme ->
+                        items(shown, key = { "${it.channel}|${it.start}|${it.end}|${it.title}" }, contentType = { "live-programme" }) { programme ->
                             val rowFocus = remember { FocusRequester() }
                             val booked = channel?.let { media -> reminders.any { it.id == ProgrammeReminder.id(media, programme) && it.status == "pending" } } == true
-                            val time = DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(programme.start))
+                            val time = remember(programme.start) { LiveProgrammeDateFormatter.withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(programme.start)) }
                             TvAction("$time ${if (programme.current(now)) "正在播 · " else ""}${programme.title}${if (booked) " · 已预约" else ""}",
                                 Modifier.fillMaxWidth().focusRequester(rowFocus).then(if (programme == programmeAnchor) Modifier.focusRequester(programmeFocus) else Modifier).onFocusChanged {
-                                    if (it.isFocused && userNavigating) { listRestored = true; savedProgramme = programme; focusRegion = "programme"; if (dateText.isBlank()) dateText = calendar.day.toString() }
+                                    if (it.isFocused && navFlag[0]) { listRestored = true; savedProgramme = programme; focusRegion = "programme"; if (dateText.isBlank()) dateText = calendar.day.toString() }
                                 }, programme.current(now)) {
-                                userNavigating = false; savedProgramme = programme; focusRegion = "programme"; if (dateText.isBlank()) dateText = calendar.day.toString()
+                                navFlag[0] = false; savedProgramme = programme; focusRegion = "programme"; if (dateText.isBlank()) dateText = calendar.day.toString()
                                 if (programme.current(now)) channel?.let(::enterFullscreen) else { detailOrigin = programmeFocus; reminderError = ""; details = programme }
                             }
                         }
@@ -649,24 +805,26 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
     }
     if (remindersOpen) TvDialog(onDismissRequest = { if (!reminderBusy) { remindersOpen = false; restoreReminderFocus = remindersFocus } }) {
         val close = remember { FocusRequester() }
-        Column(Modifier.widthIn(max = 720.dp).heightIn(max = 540.dp).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("节目预约", fontSize = 24.sp)
-            Text("系统可能延迟提醒；点击通知后需确认频道播放。", fontSize = 15.sp)
-            if (reminders.isEmpty()) Text("暂无预约，可在未来节目详情中添加")
-            if (reminderBusy || reminderError.isNotBlank()) Text(if (reminderBusy) "正在保存…" else reminderError)
+        TvGlassDialogSurface(Modifier.widthIn(max = 720.dp).heightIn(max = 540.dp)) {
+        Column(Modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("节目预约", fontSize = 24.sp, fontWeight = FontWeight.SemiBold)
+            Text("系统可能延迟提醒；点击通知后需确认频道播放。", color = Muted, fontSize = 15.sp)
+            if (reminders.isEmpty()) Text("暂无预约，可在未来节目详情中添加", color = Muted)
+            if (reminderBusy || reminderError.isNotBlank()) Text(if (reminderBusy) "正在保存…" else reminderError, color = Amber)
             LazyColumn(Modifier.weight(1f, fill = false), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(reminders, key = { it.id }) { item ->
                     val status = when (item.status) { "pending" -> "待提醒"; "delivered" -> "已发送"; "missed" -> "已错过"; "blocked" -> "通知未开启"; else -> "发送失败" }
-                    val time = DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(item.start))
+                    val time = remember(item.start) { LiveProgrammeDateFormatter.withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(item.start)) }
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                        Text("$time ${item.channel} · $status", fontSize = 15.sp)
+                        Text("$time ${item.channel} · $status", color = Muted, fontSize = 14.sp)
                         TvAction("${if (item.status == "pending") "取消预约" else "移除记录"} · ${item.title}", Modifier.fillMaxWidth()) {
                             changeReminder(after = { close.requestFocus() }) { reminderStore.cancel(item.id) }
                         }
                     }
                 }
             }
-            TvAction("关闭", Modifier.focusRequester(close)) { if (!reminderBusy) { remindersOpen = false; restoreReminderFocus = remindersFocus } }
+            TvAction("关闭", Modifier.focusRequester(close), primary = true) { if (!reminderBusy) { remindersOpen = false; restoreReminderFocus = remindersFocus } }
+        }
         }
         LaunchedEffect(Unit) { close.requestFocus() }
     }
@@ -693,16 +851,17 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
         }
     }
     TvDialog(onDismissRequest = { if (!saving) close() }) {
-        Column(Modifier.widthIn(max = 720.dp).heightIn(max = 540.dp).background(Raised, RoundedCornerShape(16.dp)).padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-            Text("匹配节目单频道 · ${media.title}", fontSize = 23.sp)
-            Text("按节目单频道名称或标识搜索；相同名称请核对标识。", fontSize = 16.sp)
+        TvGlassDialogSurface(Modifier.widthIn(max = 720.dp).heightIn(max = 540.dp)) {
+        Column(Modifier.fillMaxWidth().padding(24.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Text("匹配节目单频道 · ${media.title}", fontSize = 23.sp, fontWeight = FontWeight.SemiBold)
+            Text("按节目单频道名称或标识搜索；相同名称请核对标识。", color = Muted, fontSize = 15.sp)
             TvAction("恢复自动匹配", Modifier.focusRequester(autoFocus), manualId.isBlank()) { choose("") }
             InputField(query, { query = it }, "查找节目单频道", Modifier.fillMaxWidth().focusRequester(searchFocus).onPreviewKeyEvent {
                 if (it.type == KeyEventType.KeyDown && it.key == Key.DirectionDown && matches.isNotEmpty()) {
                     scope.launch { resultsList.scrollToItem(0); withFrameNanos { }; firstResult.requestFocus() }; true
                 } else false
             })
-            Text(if (saving) "正在保存…" else error.ifBlank { "${matches.size} 个匹配频道" }, fontSize = 15.sp)
+            Text(if (saving) "正在保存…" else error.ifBlank { "${matches.size} 个匹配频道" }, color = Muted, fontSize = 15.sp)
             LazyColumn(Modifier.weight(1f, fill = false), state = resultsList, verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 items(matches, key = { it }) { id -> TvAction("${guide.names[id]?.firstOrNull().orEmpty().ifBlank { "未命名频道" }} · $id",
                     Modifier.fillMaxWidth().then(if (id == matches.firstOrNull()) Modifier.focusRequester(firstResult).onPreviewKeyEvent {
@@ -710,6 +869,7 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                     } else Modifier), manualId == id) { choose(id) } }
             }
             TvAction("取消") { if (!saving) close() }
+        }
         }
         LaunchedEffect(Unit) { autoFocus.requestFocus() }
     }

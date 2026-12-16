@@ -33,9 +33,11 @@ internal class JsSpider(private val script: String, private val tag: String) : S
     private var nextInvocation = 0L
     private var activeInvocation: String? = null
     private var extend = ""
+    private var storage: JsScopedStorage = JsScopedStorage(null)
 
     override fun init(context: Context, extend: String) {
         this.extend = extend
+        this.storage = JsScopedStorage.forSource(context, tag)
         try { runBlocking(dispatcher) { initializeEngine() } }
         catch (failure: Throwable) { destroy(); throw failure }
     }
@@ -55,6 +57,8 @@ internal class JsSpider(private val script: String, private val tag: String) : S
             global.setProperty("__pdfh", JSCallFunction { args -> DrpyPdf.value(args.getOrNull(0)?.toString() ?: "", args.getOrNull(1)?.toString() ?: "") })
             global.setProperty("__pd", JSCallFunction { args -> DrpyPdf.absolute(args.getOrNull(0)?.toString() ?: "", args.getOrNull(1)?.toString() ?: "", args.getOrNull(2)?.toString() ?: "") })
             global.setProperty("__local", JSCallFunction { args -> localUrl(args.getOrNull(0)?.toString() ?: "{}") })
+            global.setProperty("__storage", JSCallFunction { args -> storage.handle(args.getOrNull(0)?.toString() ?: "{}") })
+            global.setProperty("__crypto", JSCallFunction { args -> JsCryptoBridge.handle(args.getOrNull(0)?.toString() ?: "{}") })
             global.setProperty("__complete", JSCallFunction { args ->
                 if (args.getOrNull(0)?.toString() == activeInvocation) completion?.complete(args.getOrNull(1)?.toString() ?: "null")
                 null
@@ -64,7 +68,8 @@ internal class JsSpider(private val script: String, private val tag: String) : S
                 null
             })
             instance.evaluate(BOOTSTRAP, "freedesk-profile-v1.js")
-            instance.evaluate(script, "$tag.js")
+            instance.evaluate(JsBootstrapV2.SCRIPT, "freedesk-profile-v2.js")
+            instance.evaluate(JsModulePreprocessor.preprocess(script), "$tag.js")
             invoke("init", listOf(extend), true)
         } catch (failure: Throwable) {
             val failed = quickJs; quickJs = null

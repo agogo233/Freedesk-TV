@@ -2,6 +2,7 @@ package com.freedesk.tv
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -11,7 +12,9 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.DialogProperties
@@ -29,19 +32,26 @@ internal fun playableLiveChannels(channels: List<Media>, sourceId: String): List
     var group by remember { mutableStateOf<String?>(null) }
     var groupsOpen by remember { mutableStateOf(false) }
     var restoreFilter by remember { mutableStateOf(false) }
-    val groups = channels.map { it.remark.ifBlank { "默认分组" } }.distinct()
-    val filtered = channels.filter { group == null || it.remark.ifBlank { "默认分组" } == group }
+    val groups = remember(channels) { channels.map { it.remark.ifBlank { "默认分组" } }.distinct() }
+    val filtered = remember(channels, group) { channels.filter { group == null || it.remark.ifBlank { "默认分组" } == group } }
+    val channelKey = remember(channels) { "${channels.size}:${channels.firstOrNull()?.id.orEmpty()}:${channels.lastOrNull()?.id.orEmpty()}" }
     val filterFocus = remember { FocusRequester() }; val closeFocus = remember { FocusRequester() }
     val inputMode = LocalInputModeManager.current.inputMode
-    val targetIndex = if (groupsOpen) (groups.indexOf(group) + 1).coerceAtLeast(0) else filtered.indexOfFirst { it.id == current?.mediaId && it.sourceId == current.sourceId }.coerceAtLeast(0)
+    val targetIndex = remember(groupsOpen, groups, group, filtered, current?.mediaId, current?.sourceId) {
+        if (groupsOpen) (groups.indexOf(group) + 1).coerceAtLeast(0)
+        else filtered.indexOfFirst { it.id == current?.mediaId && it.sourceId == current.sourceId }.coerceAtLeast(0)
+    }
     fun back() { if (groupsOpen) { groupsOpen = false; restoreFilter = true } else close() }
     TvDialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        PlayerCinemaOverlay {
         BackHandler { back() }
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-            Column(Modifier.fillMaxHeight().fillMaxWidth(0.5f).background(Raised).padding(24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                Text(if (groupsOpen) "频道分组" else "频道 · ${filtered.size}", fontSize = 25.sp, color = Ink)
+            TvGlassDrawerSurface(Modifier.fillMaxHeight().fillMaxWidth(0.46f).widthIn(min = 380.dp, max = 520.dp)) {
+            Column(Modifier.fillMaxSize().padding(22.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                Text(if (groupsOpen) "频道分组" else "频道 · ${filtered.size}", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink)
                 if (!groupsOpen) TvAction("分组：${group ?: "全部"}", Modifier.fillMaxWidth().focusRequester(filterFocus)) { groupsOpen = true }
-                key(groupsOpen, group, channels.map { it.id }, loading) {
+                key(groupsOpen, group, channelKey, loading) {
                   val rowFocus = remember { FocusRequester() }
                   val list = rememberLazyListState(initialFirstVisibleItemIndex = targetIndex)
                   LaunchedEffect(inputMode) {
@@ -72,6 +82,8 @@ internal fun playableLiveChannels(channels: List<Media>, sourceId: String): List
                 }
                 TvAction(if (groupsOpen) "返回频道" else "关闭频道", Modifier.fillMaxWidth().focusRequester(closeFocus), onClick = ::back)
             }
+            }
+        }
         }
     }
 }

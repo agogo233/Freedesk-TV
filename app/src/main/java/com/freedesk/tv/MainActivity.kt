@@ -210,6 +210,7 @@ class MainActivity : ComponentActivity() {
                 try { migrationPicker.launch("Freedesk-TV-migration.json"); return@launch }
                 catch (_: android.content.ActivityNotFoundException) { migrationDraft = null; drafts.clear(staged) }
                 catch (_: SecurityException) { migrationDraft = null; drafts.clear(staged) }
+                catch (_: RuntimeException) { migrationDraft = null; drafts.clear(staged) }
             }
             runCatching { withContext(Dispatchers.IO) { MigrationFiles.save(this@MainActivity, document) } }
                 .onSuccess { model.message("迁移包已保存：${it.location}；可从迁移导入中的‘最近导出的迁移包’读取") }
@@ -287,11 +288,11 @@ class MainActivity : ComponentActivity() {
                 lyricsRevision = lyricsRevision,
                 exportDiagnostics = ::exportDiagnostics,
                 // Providers disagree on .lrc MIME types; validate the bounded content after selection.
-                pickLyrics = { song -> assetTarget(song)?.let { lyricsTarget = it; lyricsPicker.launch(arrayOf("*/*")) } },
-                pickArtwork = { song -> assetTarget(song)?.let { artworkTarget = it; artworkPicker.launch(arrayOf("image/*")) } }, artworkRevision = artworkRevision,
+                pickLyrics = { song -> assetTarget(song)?.let { lyricsTarget = it; runCatching { lyricsPicker.launch(arrayOf("*/*")) }.onFailure { lyricsTarget = null; model.message("当前设备未安装系统文件选择器") } } },
+                pickArtwork = { song -> assetTarget(song)?.let { artworkTarget = it; runCatching { artworkPicker.launch(arrayOf("image/*")) }.onFailure { artworkTarget = null; model.message("当前设备未安装系统文件选择器") } } }, artworkRevision = artworkRevision,
                 pickConfig = { chooseConfig() },
                 pickLocalConfig = { chooseConfig(preferSystem = false) },
-                pickMedia = { mediaPicker.launch(arrayOf("audio/*", "video/*")) },
+                pickMedia = { runCatching { mediaPicker.launch(arrayOf("audio/*", "video/*")) }.onFailure { model.message("当前设备未安装系统文件选择器，可通过音乐目录或来源添加媒体") } },
                 pickSubtitle = { key -> subtitleTarget = key; runCatching { subtitlePicker.launch(arrayOf("text/plain", "application/x-subrip", "text/x-ssa", "application/octet-stream", "*/*")) }.onFailure { subtitleTarget = null; model.message("设备没有可用的系统文件选择器") } },
                 subtitleRevision = subtitleRevision,
                 exportMigration = ::exportMigration, importMigrationFile = { importMigrationFile() },

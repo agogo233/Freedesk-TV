@@ -66,7 +66,7 @@ data class Source(val id: String, val name: String, val url: String, val kind: I
     val runtimeApproved: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
         kind == 3 && runtimeSha256.matches(SHA256_HEX_REGEX) && runtimeConfigDigest == configDigest && runtimeApprovedAt > 0
     }
-    val supported: Boolean get() = kind == 0 || kind == 1 || kind == 4 || kind == -1 || runtimeApproved
+    val supported: Boolean get() = kind == 0 || kind == 1 || kind == 4 || kind == -1 || runtimeApproved || BuiltinRuleEngine.isBuiltinSupported(this)
     val searchable: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {
         kind != -1 && (parsedSiteConfig?.optInt("searchable", 1) != 0)
     }
@@ -187,7 +187,11 @@ data class Media(val id: String, val sourceId: String, val remoteId: String, val
                  val discNumber: Int = 0, val trackNumber: Int = 0, val year: Int = 0, val format: String = "", val segment: CueSegment? = null,
                  val fileRevision: String = "", val musicDirectory: String = "",
                  val vodYear: String = "", val vodArea: String = "", val vodLang: String = "", val vodType: String = "",
-                 val liveIdentityConflict: Boolean = false) {
+                 val liveIdentityConflict: Boolean = false,
+                 val vodTag: String = "",
+                 val catchup: String = "",
+                 val catchupSource: String = "",
+                 val catchupDays: Int = 0) {
     fun json() = JSONObject().put("id", id).put("sourceId", sourceId).put("remoteId", remoteId)
         .put("title", title).put("poster", poster).put("summary", summary).put("remark", remark)
         .put("domain", domain).put("tvgId", tvgId).put("tvgName", tvgName).put("locationPath", locationPath)
@@ -195,7 +199,13 @@ data class Media(val id: String, val sourceId: String, val remoteId: String, val
         .put("discNumber", discNumber).put("trackNumber", trackNumber).put("year", year).put("format", format).put("segment", segment?.json())
         .put("fileRevision", fileRevision).put("musicDirectory", musicDirectory)
         .put("vodYear", vodYear).put("vodArea", vodArea).put("vodLang", vodLang).put("vodType", vodType)
-        .apply { if (liveIdentityConflict) put("liveIdentityConflict", true) }
+        .apply {
+            if (liveIdentityConflict) put("liveIdentityConflict", true)
+            if (vodTag.isNotBlank()) put("vodTag", vodTag)
+            if (catchup.isNotBlank()) put("catchup", catchup)
+            if (catchupSource.isNotBlank()) put("catchupSource", catchupSource)
+            if (catchupDays > 0) put("catchupDays", catchupDays)
+        }
         .put("lines", JSONArray(lines.map { line ->
             JSONObject().put("name", line.name).put("episodes", JSONArray(line.episodes.map {
                 JSONObject().put("name", it.name).put("url", it.url)
@@ -214,13 +224,85 @@ data class Media(val id: String, val sourceId: String, val remoteId: String, val
             if (j.has("segment") && !j.isNull("segment")) CueSegment.from(j.getJSONObject("segment")) else null,
             j.optString("fileRevision"), j.optString("musicDirectory"),
             j.optString("vodYear"), j.optString("vodArea"), j.optString("vodLang"), j.optString("vodType"),
-            j.optBoolean("liveIdentityConflict"))
+            j.optBoolean("liveIdentityConflict"), j.optString("vodTag"),
+            j.optString("catchup"), j.optString("catchupSource"), j.optInt("catchupDays", 0))
     }
 }
+internal const val CATALOG_PAGE_COUNT_SENTINEL = 100_000
+
+internal fun isSentinelPageCount(rawPageCount: Int, sourceKind: Int = -1, rawTotal: Int? = null): Boolean {
+    if (rawPageCount <= 0) return true
+    if (rawPageCount >= CATALOG_PAGE_COUNT_SENTINEL) return true
+    if (sourceKind == 3 && (rawPageCount == 999 || rawPageCount == 9999)) {
+        val totalUnreliable = rawTotal == null || rawTotal <= 0 || rawTotal == rawPageCount || rawTotal >= CATALOG_PAGE_COUNT_SENTINEL
+        if (totalUnreliable) return true
+    }
+    return false
+}
+
+internal data class ResolvedPagination(val page: Int, val pageCount: Int, val pageCountKnown: Boolean)
+
+internal fun parsePositiveLong(raw: Any?): Long? {
+    if (raw == null || raw == JSONObject.NULL || raw is Boolean) return null
+    return when (raw) {
+        is Int -> raw.toLong().takeIf { it > 0L }
+        is Long -> raw.takeIf { it > 0L }
+        is Number -> {
+            val value = raw.toDouble()
+            if (!value.isFinite() || value <= 0.0 || value > Long.MAX_VALUE.toDouble()) null else value.toLong().takeIf { it > 0L }
+        }
+        is String -> {
+            val cleaned = raw.trim().replace(",", "")
+            if (cleaned.isEmpty()) null
+            else cleaned.toLongOrNull()?.takeIf { it > 0L }
+                ?: cleaned.toDoubleOrNull()?.takeIf { it.isFinite() && it > 0.0 && it <= Long.MAX_VALUE.toDouble() }?.toLong()?.takeIf { it > 0L }
+        }
+        else -> null
+    }
+}
+
+internal fun resolvePagination(
+    rawPage: Long?,
+    rawPageCount: Long?,
+    rawTotal: Long?,
+    rawLimit: Long?,
+    mediaSize: Int,
+    requestedPage: Int,
+    sourceKind: Int,
+): ResolvedPagination {
+    val page = rawPage?.coerceIn(1L, Int.MAX_VALUE.toLong())?.toInt() ?: requestedPage.coerceAtLeast(1)
+    val totalInt = rawTotal?.takeIf { it in 1L until 10_000_000L }?.toInt()
+    val limitInt = rawLimit?.takeIf { it in 1L..500L }?.toInt()
+
+    val declaredCount = when {
+        rawPageCount == null -> null
+        rawPageCount >= CATALOG_PAGE_COUNT_SENTINEL.toLong() -> null
+        else -> rawPageCount.toInt().takeUnless { isSentinelPageCount(it, sourceKind, totalInt) }
+    }
+    if (declaredCount != null) {
+        // 请求第 N 页但上游仅返回 pagecount < N（常见于后续页省略/错填为 1）：若本页仍有内容，不误判为精确末尾，交由翻页状态机沿用前页总页数。
+        if (declaredCount < page && mediaSize > 0) {
+            return ResolvedPagination(page = page, pageCount = page, pageCountKnown = false)
+        }
+        return ResolvedPagination(page = page, pageCount = declaredCount.coerceAtLeast(1), pageCountKnown = true)
+    }
+    if (totalInt != null) {
+        val derivedLimit = limitInt ?: if (page == 1 && mediaSize > 0) mediaSize else null
+        if (derivedLimit != null && derivedLimit > 0) {
+            val derived = ((totalInt.toLong() + derivedLimit - 1L) / derivedLimit)
+                .coerceIn(1L, (CATALOG_PAGE_COUNT_SENTINEL - 1).toLong()).toInt()
+            if (derived >= page || mediaSize == 0) {
+                return ResolvedPagination(page = page, pageCount = derived.coerceAtLeast(1), pageCountKnown = true)
+            }
+        }
+    }
+    return ResolvedPagination(page = page, pageCount = page.coerceAtLeast(1), pageCountKnown = false)
+}
+
 data class CatalogPage(val categories: List<Category>, val media: List<Media>, val page: Int, val pageCount: Int, val epgUrl: String = "",
                        val sourceFilters: Map<String, List<CatalogFilter>> = emptyMap(), val filtersProvided: Boolean = false,
                        val categoriesProvided: Boolean = false, val notice: String = "",
-                       val detailUnsupported: Boolean = false)
+                       val detailUnsupported: Boolean = false, val pageCountKnown: Boolean = true)
 
 internal fun isAggregateSearchMedia(source: Source, media: Media): Boolean {
     if (media.domain == "live" || media.lines.any { it.episodes.isNotEmpty() }) return false
@@ -239,7 +321,8 @@ internal fun aggregateSearchQuery(media: Media): String {
     return ""
 }
 data class ImportResult(val sources: List<Source>, val warehouses: List<Pair<String, String>>, val warnings: List<String>,
-                        val origin: String = "", val revisionDiff: List<String> = emptyList(), val configBase: String = origin)
+                        val origin: String = "", val revisionDiff: List<String> = emptyList(), val configBase: String = origin,
+                        val networkRules: NetworkRuleBundle = NetworkRuleBundle())
 data class History(val media: Media, val episode: String, val position: Long, val duration: Long, val updated: Long, val line: String = "")
 data class SearchSourceStatus(val sourceId: String, val name: String, val state: String = "pending", val count: Int = 0, val error: String = "")
 
@@ -270,9 +353,84 @@ fun JSONArray?.objects(): List<JSONObject> = if (this == null) emptyList() else
 
 object CatalogParser {
     private val htmlTag = Regex("<(?:!doctype\\s+html\\b|html\\b)", RegexOption.IGNORE_CASE)
+    private val summaryBreakTag = Regex("<\\s*(?:br\\s*/?|/p|/div|/li)\\s*>", RegexOption.IGNORE_CASE)
     private val summaryTag = Regex("<[^>]+>")
+    private val escapedHtmlTag = Regex("</?(?:p|br|div|span|b|i|strong|em|font|a|ul|ol|li|h[1-6])\\b[^>]*>", RegexOption.IGNORE_CASE)
+    private val htmlEntityRegex = Regex("&(?:#(\\d{1,7})|#[xX]([0-9a-fA-F]{1,6})|([a-zA-Z]{2,12}));")
+    private val horizontalBlankRegex = Regex("[ \\t\\u00A0\\u3000\\f]+")
+    private val excessiveNewlineRegex = Regex("\\n{3,}")
+    private val htmlNamedEntities = mapOf(
+        "nbsp" to " ",
+        "ensp" to " ",
+        "emsp" to " ",
+        "thinsp" to " ",
+        "amp" to "&",
+        "lt" to "<",
+        "gt" to ">",
+        "quot" to "\"",
+        "apos" to "'",
+        "ldquo" to "“",
+        "rdquo" to "”",
+        "lsquo" to "‘",
+        "rsquo" to "’",
+        "mdash" to "—",
+        "ndash" to "–",
+        "hellip" to "…",
+        "middot" to "·",
+        "bull" to "•",
+        "copy" to "©",
+        "reg" to "®",
+    )
 
-    internal fun summaryText(value: String): String = if ('<' in value) value.replace(summaryTag, "") else value
+    private fun decodeHtmlEntitiesOnce(text: String): String {
+        if ('&' !in text) return text
+        return htmlEntityRegex.replace(text) { m ->
+            val dec = m.groupValues[1]
+            val hex = m.groupValues[2]
+            val name = m.groupValues[3]
+            when {
+                dec.isNotEmpty() -> {
+                    val cp = dec.toIntOrNull()
+                    when {
+                        cp == null -> m.value
+                        cp == 0xA0 || cp == 0x3000 -> " "
+                        cp == 0x09 || cp == 0x0A || (cp in 0x20..0x10FFFF && cp !in 0xD800..0xDFFF) -> String(Character.toChars(cp))
+                        else -> m.value
+                    }
+                }
+                hex.isNotEmpty() -> {
+                    val cp = hex.toIntOrNull(16)
+                    when {
+                        cp == null -> m.value
+                        cp == 0xA0 || cp == 0x3000 -> " "
+                        cp == 0x09 || cp == 0x0A || (cp in 0x20..0x10FFFF && cp !in 0xD800..0xDFFF) -> String(Character.toChars(cp))
+                        else -> m.value
+                    }
+                }
+                else -> htmlNamedEntities[name.lowercase()] ?: m.value
+            }
+        }
+    }
+
+    internal fun summaryText(value: String): String {
+        if (value.isBlank()) return ""
+        val needsWork = '<' in value || '&' in value || '\r' in value || '\u00A0' in value ||
+            '\u3000' in value || '\t' in value || "  " in value || "\n\n\n" in value
+        if (!needsWork) return value.trim()
+        var text = value.replace("\r\n", "\n").replace('\r', '\n')
+        if ('<' in text) {
+            text = text.replace(summaryBreakTag, "\n").replace(summaryTag, "")
+        }
+        if ('&' in text) {
+            text = decodeHtmlEntitiesOnce(text)
+            if ('&' in text) text = decodeHtmlEntitiesOnce(text)
+            if ('<' in text) text = text.replace(summaryBreakTag, "\n").replace(escapedHtmlTag, "")
+        }
+        val lines = text.split('\n').map { line ->
+            horizontalBlankRegex.replace(line, " ").trim()
+        }
+        return excessiveNewlineRegex.replace(lines.joinToString("\n"), "\n\n").trim()
+    }
 
     fun isWebPage(text: String): Boolean {
         val start = text.trimStart().removePrefix("\uFEFF").trimStart()
@@ -351,8 +509,9 @@ object CatalogParser {
 
     fun import(text: String, origin: String, base: String = origin): ImportResult {
         require(text.toByteArray().size <= 4 * 1024 * 1024) { "配置超过 4 MB（首版上限），请拆分后导入" }
-        // Detect JSON after comments, but preserve non-JSON playlists verbatim.
-        val original = text.removePrefix("\uFEFF")
+        // 自动解包伪装图片/** Base64 或 TVBox AES-128-CBC 加密配置，同时保持非 JSON 直播文本原样透传。
+        val envelope = ConfigEnvelopeDecoder.decode(text)
+        val original = envelope.text.removePrefix("\uFEFF")
         val clean = if (original.trimStart().let { it.startsWith("{") || it.startsWith("//") || it.startsWith("/*") })
             configWithoutComments(original).takeIf { it.trimStart().startsWith("{") } ?: original else original
         if (!clean.trimStart().startsWith("{")) {
@@ -372,11 +531,10 @@ object CatalogParser {
         }
         require(warehouses.size <= 20) { "仓库引用超过 20 个上限" }
         val warnings = mutableListOf<String>()
-        // hosts/doh are parsed for future DNS configuration but not applied in the current release.
-        val hostCount = j.optJSONArray("hosts")?.length() ?: 0
-        val dohCount = j.optJSONArray("doh")?.length() ?: 0
-        if (hostCount > 0) warnings += "hosts 映射 $hostCount 条已识别但尚未应用"
-        if (dohCount > 0) warnings += "doh 提供方 $dohCount 条已识别但尚未应用"
+        val networkRules = NetworkRuleParser.parse(j)
+        if (envelope.format != "plain") {
+            warnings += "已自动解包加密/伪装配置（${envelope.format}）"
+        }
         val vipFlags = playbackFlags(j.opt("flags"))
         val sites = j.optJSONArray("sites").objects().mapNotNull { site ->
             val name = site.optString("name", site.optString("key", "未命名来源"))
@@ -405,10 +563,10 @@ object CatalogParser {
             }.onFailure { warnings += "直播配置地址无效" }
         }
         require(sites.isNotEmpty() || warehouses.isNotEmpty()) { "没有可导入的站点或仓库" }
-        return ImportResult(sites.distinctBy { it.id }, warehouses, warnings, origin, configBase = base)
+        return ImportResult(sites.distinctBy { it.id }, warehouses, warnings, origin, configBase = base, networkRules = networkRules)
     }
 
-    fun json(text: String, source: Source): CatalogPage {
+    fun json(text: String, source: Source, requestedPage: Int = 1): CatalogPage {
         val outer = JSONObject(text)
         val nested = outer.optJSONObject("data")
         val j = if (nested != null && !outer.has("list") && !outer.has("class")) nested else outer
@@ -442,14 +600,43 @@ object CatalogParser {
                 }
             }
             Media(stableId(source.id, id), source.id, id, row.optString("vod_name", "未命名"),
-                row.optString("vod_pic").takeIf { it.isNotBlank() }?.let { posterUrl(it, source.url) }.orEmpty(), summaryText(row.optString("vod_content")),
+                row.optString("vod_pic").takeIf { it.isNotBlank() }?.let { posterUrl(it, source.url) }.orEmpty(), summaryText(row.optString("vod_content").ifBlank { row.optString("vod_blurb") }),
                 row.optString("vod_remarks"), lines = lines,
                 vodYear = row.optString("vod_year").trim(), vodArea = row.optString("vod_area").trim().replace('/', ',').split(',').firstOrNull()?.trim().orEmpty(),
-                vodLang = row.optString("vod_lang").trim(), vodType = row.optString("vod_type").orEmpty().trim())
+                vodLang = row.optString("vod_lang").trim(), vodType = row.optString("vod_type").orEmpty().trim(),
+                vodTag = row.optString("vod_tag").trim())
         }.distinctBy { it.id }
-        return CatalogPage(categories, media, j.optInt("page", 1), j.optInt("pagecount", 1).coerceAtLeast(1),
+        val containers = buildList {
+            add(j)
+            if (j !== outer) add(outer)
+            j.optJSONObject("pagination")?.let { add(it) }
+            j.optJSONObject("pageInfo")?.let { add(it) }
+            if (j !== outer) {
+                outer.optJSONObject("pagination")?.let { add(it) }
+                outer.optJSONObject("pageInfo")?.let { add(it) }
+            }
+        }
+        fun firstLong(vararg keys: String): Long? {
+            for (container in containers) {
+                for (key in keys) {
+                    if (!container.has(key) || container.isNull(key)) continue
+                    parsePositiveLong(container.opt(key))?.let { return it }
+                }
+            }
+            return null
+        }
+        val pagination = resolvePagination(
+            rawPage = firstLong("page", "pg", "pageIndex", "page_index", "current", "currentPage", "current_page"),
+            rawPageCount = firstLong("pagecount", "pageCount", "page_count", "total_pages", "totalPages", "pages", "maxPage", "max_page", "last_page", "lastPage"),
+            rawTotal = firstLong("total", "recordcount", "recordCount", "total_count", "totalCount"),
+            rawLimit = firstLong("limit", "pagesize", "pageSize", "page_size", "per_page", "perPage"),
+            mediaSize = media.size,
+            requestedPage = requestedPage,
+            sourceKind = source.kind,
+        )
+        return CatalogPage(categories, media, pagination.page, pagination.pageCount,
             sourceFilters = filters(j), filtersProvided = j.has("filters"), categoriesProvided = j.has("class"), notice = source.categoryWarning(declaredCategories),
-            detailUnsupported = j.optBoolean("_freedeskDetailUnsupported", false))
+            detailUnsupported = j.optBoolean("_freedeskDetailUnsupported", false), pageCountKnown = pagination.pageCountKnown)
     }
 
     private fun filters(j: JSONObject): Map<String, List<CatalogFilter>> {
@@ -500,46 +687,143 @@ object CatalogParser {
 
     fun live(text: String, sourceId: String, base: String): List<Media> {
         require(!isWebPage(text)) { "直播接口返回网页而非播放列表" }
-        val result = linkedMapOf<String, Media>()
+        class ChannelAcc(
+            val key: String,
+            val label: String,
+            val group: String,
+            var logo: String,
+            var tvgId: String,
+            var tvgName: String,
+            var conflict: Boolean,
+            var catchup: String,
+            var catchupSource: String,
+            var catchupDays: Int,
+        ) {
+            val seenUrls = linkedSetOf<String>()
+            val routes = mutableListOf<Pair<String, Episode>>()
+        }
+        val result = linkedMapOf<String, ChannelAcc>()
         var name = ""
         var group = "默认分组"
         var logo = ""
         var tvgId = ""
         var tvgName = ""
+        var catchupSpec = LiveCatchupAndProtocol.CatchupSpec()
+        var pendingHeaders = linkedMapOf<String, String>()
+        fun normTvgId(v: String) = v.trim().lowercase().replace(Regex("[^a-z0-9\\u4e00-\\u9fa5]"), "")
         text.lineSequence().forEach { raw ->
             val line = raw.trim().removePrefix("\uFEFF")
             when {
-                line.startsWith("#EXTINF:") -> {
+                line.startsWith("#EXTINF:", ignoreCase = true) -> {
                     name = line.substringAfterLast(',').ifBlank { "未命名频道" }
-                    group = LIVE_GROUP_REGEX.find(line)?.groupValues?.get(1) ?: "默认分组"
+                    group = LIVE_GROUP_REGEX.find(line)?.groupValues?.get(1)?.ifBlank { null } ?: group.ifBlank { "默认分组" }
                     logo = LIVE_LOGO_REGEX.find(line)?.groupValues?.get(1) ?: ""
                     tvgId = LIVE_TVG_ID_REGEX.find(line)?.groupValues?.get(1) ?: ""
                     tvgName = LIVE_TVG_NAME_REGEX.find(line)?.groupValues?.get(1) ?: ""
+                    catchupSpec = LiveCatchupAndProtocol.parseCatchupFromExtinf(line)
+                    pendingHeaders = linkedMapOf()
                 }
-                line.endsWith(",#genre#", true) -> group = line.substringBefore(',')
-                line.isNotBlank() && !line.startsWith('#') -> {
-                    val hasName = line.contains(',') && !line.startsWith("http")
-                    if (!hasName && name.isBlank() && !line.startsWith("http://") && !line.startsWith("https://")) return@forEach
-                    val label = if (hasName) line.substringBefore(',') else name.ifBlank { "频道 ${result.size + 1}" }
-                    val urls = (if (hasName) line.substringAfter(',') else line).split('#')
-                        .mapNotNull { runCatching { httpUrl(it, base) }.getOrNull() }.distinct()
-                    if (urls.isNotEmpty()) {
-                        val key = stableId(sourceId, group, label)
-                        val channel = result[key]
-                        val old = channel?.lines?.flatMap { it.episodes }.orEmpty()
-                        val episodes = (old + urls.map { Episode(label, it) }).distinctBy { it.url }
-                        val oldId = channel?.tvgId.orEmpty()
-                        val conflictingId = oldId.isNotBlank() && tvgId.isNotBlank() && oldId.trim() != tvgId.trim()
-                        result[key] = Media(key, sourceId, key, label, logo, remark = group, domain = "live",
-                            lines = episodes.mapIndexed { i, ep -> PlayLine("线路 ${i + 1}", listOf(ep)) },
-                            tvgId = oldId.ifBlank { tvgId }, tvgName = tvgName.ifBlank { channel?.tvgName.orEmpty() },
-                            liveIdentityConflict = channel?.liveIdentityConflict == true || conflictingId)
+                line.startsWith("#EXTGRP:", ignoreCase = true) -> {
+                    val g = line.substringAfter(':').trim()
+                    if (g.isNotBlank()) group = g
+                }
+                line.startsWith("#EXTVLCOPT:", ignoreCase = true) -> {
+                    val opt = line.substringAfter(':').trim()
+                    val eq = opt.indexOf('=')
+                    if (eq > 0) {
+                        val k = opt.substring(0, eq).trim().lowercase()
+                        val v = opt.substring(eq + 1).trim()
+                        if (v.isNotBlank()) when (k) {
+                            "http-user-agent" -> pendingHeaders["User-Agent"] = v
+                            "http-referrer", "http-referer" -> pendingHeaders["Referer"] = v
+                            "http-origin" -> pendingHeaders["Origin"] = v
+                        }
                     }
-                    name = ""; logo = ""; tvgId = ""; tvgName = ""
+                }
+                line.startsWith("#KODIPROP:", ignoreCase = true) -> {
+                    val prop = line.substringAfter(':').trim()
+                    if (prop.startsWith("inputstream.adaptive.stream_headers=", ignoreCase = true)) {
+                        prop.substringAfter('=').split('&').forEach { kv ->
+                            val eq = kv.indexOf('=')
+                            if (eq > 0) {
+                                val k = kv.substring(0, eq).trim()
+                                val v = runCatching { java.net.URLDecoder.decode(kv.substring(eq + 1).trim(), "UTF-8") }.getOrElse { kv.substring(eq + 1).trim() }
+                                if (k.isNotBlank() && v.isNotBlank()) pendingHeaders[k] = v
+                            }
+                        }
+                    }
+                }
+                line.endsWith(",#genre#", true) -> group = line.substringBefore(',').ifBlank { "默认分组" }
+                line.isNotBlank() && !line.startsWith('#') -> {
+                    val lower = line.lowercase()
+                    val startsWithProtocol = lower.startsWith("http://") || lower.startsWith("https://") ||
+                        lower.startsWith("//") ||
+                        lower.startsWith("rtmp://") || lower.startsWith("rtmps://") ||
+                        lower.startsWith("rtsp://") || lower.startsWith("rtsps://") ||
+                        lower.startsWith("rtp://") || lower.startsWith("udp://")
+                    val hasName = line.contains(',') && !startsWithProtocol
+                    if (!hasName && name.isBlank() && !startsWithProtocol) return@forEach
+                    val label = if (hasName) line.substringBefore(',').trim() else name.ifBlank { "频道 ${result.size + 1}" }
+                    val entries = (if (hasName) line.substringAfter(',') else line).split('#')
+                        .mapNotNull { LiveCatchupAndProtocol.parseLiveEntry(it, base, pendingHeaders) }
+                    if (entries.isNotEmpty()) {
+                        val key = stableId(sourceId, group, label)
+                        val acc = result.getOrPut(key) {
+                            ChannelAcc(
+                                key = key,
+                                label = label,
+                                group = group,
+                                logo = logo,
+                                tvgId = tvgId,
+                                tvgName = tvgName,
+                                conflict = false,
+                                catchup = catchupSpec.mode,
+                                catchupSource = catchupSpec.sourceTemplate,
+                                catchupDays = catchupSpec.days,
+                            )
+                        }
+                        if (acc.logo.isBlank() && logo.isNotBlank()) acc.logo = logo
+                        val oldId = acc.tvgId
+                        if (oldId.isNotBlank() && tvgId.isNotBlank() && normTvgId(oldId) != normTvgId(tvgId)) {
+                            acc.conflict = true
+                        }
+                        if (acc.tvgId.isBlank() && tvgId.isNotBlank()) acc.tvgId = tvgId
+                        if (acc.tvgName.isBlank() && tvgName.isNotBlank()) acc.tvgName = tvgName
+                        if (acc.catchup.isBlank() && catchupSpec.mode.isNotBlank()) acc.catchup = catchupSpec.mode
+                        if (acc.catchupSource.isBlank() && catchupSpec.sourceTemplate.isNotBlank()) acc.catchupSource = catchupSpec.sourceTemplate
+                        if (catchupSpec.days > acc.catchupDays) acc.catchupDays = catchupSpec.days
+                        entries.forEach { parsed ->
+                            if (acc.seenUrls.add(parsed.url)) {
+                                acc.routes += (parsed.label to Episode(label, parsed.url))
+                            }
+                        }
+                    }
+                    name = ""; logo = ""; tvgId = ""; tvgName = ""; catchupSpec = LiveCatchupAndProtocol.CatchupSpec()
+                    pendingHeaders = linkedMapOf()
                 }
             }
         }
-        return result.values.toList()
+        return result.values.map { acc ->
+            Media(
+                id = acc.key,
+                sourceId = sourceId,
+                remoteId = acc.key,
+                title = acc.label,
+                poster = acc.logo,
+                remark = acc.group,
+                domain = "live",
+                lines = acc.routes.mapIndexed { i, (routeLabel, ep) ->
+                    val lineName = if (routeLabel.isNotBlank()) "线路 ${i + 1} · $routeLabel" else "线路 ${i + 1}"
+                    PlayLine(lineName, listOf(ep))
+                },
+                tvgId = acc.tvgId,
+                tvgName = acc.tvgName,
+                liveIdentityConflict = acc.conflict,
+                catchup = acc.catchup,
+                catchupSource = acc.catchupSource,
+                catchupDays = acc.catchupDays,
+            )
+        }
     }
 }
 

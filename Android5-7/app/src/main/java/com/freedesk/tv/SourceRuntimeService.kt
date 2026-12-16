@@ -23,8 +23,13 @@ class SourceRuntimeService : Service() {
     private val instanceSnapshot = java.util.concurrent.ConcurrentHashMap<String, Instance>()
     private data class VerifiedSourceStamp(val version: Long, val source: Source?)
     private val verifiedSourceCache = java.util.concurrent.ConcurrentHashMap<String, VerifiedSourceStamp>()
+    private val externalPlaybackActiveUntilMs = java.util.concurrent.atomic.AtomicLong(0L)
     private lateinit var proxy: SourceProxy
     private lateinit var messenger: Messenger
+
+    private fun hasActiveMediaPlayback(): Boolean =
+        (::proxy.isInitialized && proxy.hasRecentStreamProgress()) ||
+            SystemClock.elapsedRealtime() < externalPlaybackActiveUntilMs.get()
 
     private fun lookupActiveSource(sourceId: String): Source? {
         val library = (application as FreedeskApplication).library
@@ -34,7 +39,10 @@ class SourceRuntimeService : Service() {
         return library.source(sourceId).also { verifiedSourceCache[sourceId] = VerifiedSourceStamp(version, it) }
     }
 
-    private fun syncProxyBridge(loader: ClassLoader, port: Int, lanHost: String) {
+    private fun syncProxyBridge(loader: ClassLoader, port: Int, lanHost: String, force: Boolean = false) {
+        val stamp = "$port|$lanHost"
+        val loaderKey = System.identityHashCode(loader)
+        if (!force && syncedProxyStamps[loaderKey] == stamp) return
         fun apply(targetLoader: ClassLoader) {
             runCatching {
                 val bridge = targetLoader.loadClass("com.github.catvod.Proxy")
@@ -50,6 +58,7 @@ class SourceRuntimeService : Service() {
             if (init.classLoader === loader) init.getMethod("loader").invoke(null) as? ClassLoader else null
         }.getOrNull()
         if (secondary != null && secondary !== loader) apply(secondary)
+        syncedProxyStamps[loaderKey] = stamp
     }
 
     override fun onCreate() {
@@ -59,19 +68,19 @@ class SourceRuntimeService : Service() {
         val threadCounter = java.util.concurrent.atomic.AtomicInteger(1)
         val proxyCounter = java.util.concurrent.atomic.AtomicInteger(1)
         workExecutor = java.util.concurrent.ThreadPoolExecutor(
-            4,
-            8,
-            30L,
+            6,
+            12,
+            60L,
             java.util.concurrent.TimeUnit.SECONDS,
-            java.util.concurrent.LinkedBlockingQueue(24),
+            java.util.concurrent.LinkedBlockingQueue(48),
             java.util.concurrent.ThreadFactory { r -> Thread(r, "source-call-${threadCounter.getAndIncrement()}").apply { isDaemon = true } },
         ).apply { allowCoreThreadTimeOut(true) }
         proxyExecutor = java.util.concurrent.ThreadPoolExecutor(
             4,
-            10,
-            30L,
+            12,
+            60L,
             java.util.concurrent.TimeUnit.SECONDS,
-            java.util.concurrent.LinkedBlockingQueue(32),
+            java.util.concurrent.LinkedBlockingQueue(48),
             java.util.concurrent.ThreadFactory { r -> Thread(r, "source-proxy-exec-${proxyCounter.getAndIncrement()}").apply { isDaemon = true } },
         ).apply { allowCoreThreadTimeOut(true) }
         proxy = SourceProxy(
@@ -106,15 +115,17 @@ class SourceRuntimeService : Service() {
                 }
                 matched
             },
+            hasExternalActivePlayback = { SystemClock.elapsedRealtime() < externalPlaybackActiveUntilMs.get() },
         )
         // 若进程内已缓存插件类加载器，重建代理服务时同步最新本地代理端口与局域网地址（含二级 Init.loader），避免旧插件 302 指向失效端口。
         val currentPort = com.github.catvod.Proxy.getPort()
         val currentLanHost = com.github.catvod.Proxy.getLanHost()
+        syncedProxyStamps.clear()
         synchronized(nativeLoaders) { nativeLoaders.values.toList() }.forEach { loader ->
-            syncProxyBridge(loader, currentPort, currentLanHost)
+            syncProxyBridge(loader, currentPort, currentLanHost, force = true)
         }
         synchronized(plainDexLoaders) { plainDexLoaders.values.toList() }.forEach { loader ->
-            syncProxyBridge(loader, currentPort, currentLanHost)
+            syncProxyBridge(loader, currentPort, currentLanHost, force = true)
         }
         messenger = Messenger(Handler(Looper.getMainLooper()) { message ->
             if (message.sendingUid != Process.myUid()) return@Handler true
@@ -132,18 +143,38 @@ class SourceRuntimeService : Service() {
                 }
                 return@Handler true
             }
-            if (message.what != CALL || deadlines.size >= 16) {
+            if (message.what == PLAYBACK_STATE) {
+                externalPlaybackActiveUntilMs.set(
+                    if (message.arg1 != 0) SystemClock.elapsedRealtime() + EXTERNAL_PLAYBACK_LEASE_MS else 0L
+                )
+                return@Handler true
+            }
+            if (message.what != CALL || deadlines.size >= 24) {
                 reply(message.replyTo, id, "", "来源运行时繁忙，请稍后重试")
                 return@Handler true
             }
             val data = Bundle(message.data)
+            val opNameForTimeout = data.getString("operation").orEmpty()
+            val timeoutMs = when (opNameForTimeout) {
+                "proxyInfo" -> 8_000L
+                "search" -> 18_000L
+                "home", "category" -> 22_000L
+                "detail" -> 24_000L
+                "warmup" -> 25_000L
+                else -> 30_000L
+            }
             val target = message.replyTo
             val timeout = Runnable {
                 val stalled = activeTasks.remove(id)
                 stalled?.cancel(true)
                 deadlines.remove(id)
-                // 仅当任务进入执行体后超过 30 秒仍真实卡死才强杀隔离。
-                if (!cancelledIds.remove(id)) Process.killProcess(Process.myPid())
+                // 对标影视仓常驻策略：单次子源超时仅中断当前任务，绝不杀掉整个 :sources 进程，
+                // 保持同仓保护壳 DexClassLoader、GoProxy 与已热连接的 4K 子源实例稳定在线。
+                if (!cancelledIds.remove(id)) {
+                    cancelledIds.add(id)
+                    android.util.Log.w("FreedeskRuntime", "task timeout id=$id op=$opNameForTimeout timeoutMs=$timeoutMs activePlayback=${hasActiveMediaPlayback()}; cancelling task only")
+                    reply(target, id, "", "来源响应超时，请重试或切换线路")
+                }
             }
             deadlines[id] = timeout
             try {
@@ -151,7 +182,7 @@ class SourceRuntimeService : Service() {
                     var result = ""; var error = ""
                     main.post {
                         if (!cancelledIds.contains(id) && deadlines[id] === timeout) {
-                            main.postDelayed(timeout, 30_000)
+                            main.postDelayed(timeout, timeoutMs)
                         }
                     }
                     try {
@@ -213,6 +244,12 @@ class SourceRuntimeService : Service() {
         when (data.getString("operation")) {
             "leaseKeep" -> { proxy.keep(source, args.getString("lease")); return "{}" }
             "leaseRelease" -> { proxy.release(source, args.getString("lease")); return "{}" }
+            "warmup" -> {
+                warmDexRuntime(source)
+                val warmMs = SystemClock.elapsedRealtime() - traceStarted
+                android.util.Log.i("FreedeskRuntime", "op=warmup src=${source.name.take(20)} ms=$warmMs")
+                return "{}"
+            }
         }
         val key = stableId(source.configDigest, source.runtimeSha256)
         val initStarted = SystemClock.elapsedRealtime()
@@ -228,7 +265,7 @@ class SourceRuntimeService : Service() {
                     instanceSnapshot.remove(source.id)
                     synchronized(instancesLock) {
                         instances.remove(source.id)?.spider?.destroy()
-                        while (instances.size >= 24) {
+                        while (instances.size >= 64) {
                             val evict = instances.keys.firstOrNull { !proxy.hasLease(it) } ?: error("正在播放的来源会话已满")
                             instanceSnapshot.remove(evict)
                             instances.remove(evict)?.spider?.destroy()
@@ -277,9 +314,11 @@ class SourceRuntimeService : Service() {
                         }
                         Profile.DEX -> {
                             // Host-owned JNI engine. Package-provided native/secondary code still requires its own profile.
-                            trace("quickjs-load-start")
-                            com.whl.quickjs.android.QuickJSLoader.init()
-                            trace("quickjs-load-complete")
+                            if (quickJsInitialized.compareAndSet(false, true)) {
+                                trace("quickjs-load-start")
+                                com.whl.quickjs.android.QuickJSLoader.init()
+                                trace("quickjs-load-complete")
+                            }
                             val host = object : ClassLoader(classLoader) {
                                 override fun loadClass(name: String, resolve: Boolean): Class<*> {
                                     if (name.startsWith("com.freedesk.")) throw ClassNotFoundException("Host business classes are not part of the source ABI")
@@ -290,13 +329,25 @@ class SourceRuntimeService : Service() {
                             val nativeDirectory = if (cachedDex != null) {
                                 cachedDex.nativeDirPath?.let { java.io.File(it) }
                             } else if (inspection.nativeLibraries.isNotEmpty()) {
-                                NativeRuntimeFiles(this).prepare(readRawBytes(), inspection.sha256, reference,
-                                    NativeRuntimeFiles.processAbis().firstOrNull() ?: error("当前进程没有受支持的 ABI"))
+                                runCatching {
+                                    NativeRuntimeFiles(this).prepare(readRawBytes(), inspection.sha256, reference,
+                                        NativeRuntimeFiles.processAbis().firstOrNull() ?: error("当前进程没有受支持的 ABI"))
+                                }.getOrElse { rawErr ->
+                                    if (inspection.genericProtectedDexExecutable || inspection.protectedDexExecutable) {
+                                        android.util.Log.w("FreedeskRuntime", "stage=${ProtectedInitStage.NATIVE_PREP} err=${rawErr.javaClass.simpleName}")
+                                        throw ProtectedInitException(
+                                            stage = ProtectedInitStage.NATIVE_PREP,
+                                            message = formatProtectedInitFailure(ProtectedInitStage.NATIVE_PREP, rawErr),
+                                            cause = rawErr,
+                                        )
+                                    }
+                                    throw rawErr
+                                }
                             } else null
                             if (cachedDex == null && freshlyParsedDex != null) {
                                 val parsed = freshlyParsedDex!!
                                 synchronized(parsedDexCache) {
-                                    while (parsedDexCache.size >= 6) {
+                                    while (parsedDexCache.size >= 12) {
                                         val firstKey = parsedDexCache.keys.firstOrNull() ?: break
                                         parsedDexCache.remove(firstKey)
                                     }
@@ -310,48 +361,109 @@ class SourceRuntimeService : Service() {
                                 }
                             }
                             val needsProtectedInit = inspection.protectedDexExecutable || inspection.genericProtectedDexExecutable || inspection.remoteProtectedDexExecutable
+                            var deferNativeLoaderCache = false
                             val loader = if (inspection.restrictedDexExecutable) RestrictedSourceClassLoader(dexFilePath, codeCacheDir.absolutePath, host, RestrictedDexProfiles.deniedClasses(inspection.restrictedDexProfile))
-                            else if (nativeDirectory == null && !needsProtectedInit) synchronized(plainDexLoaders) {
-                                plainDexLoaders[inspection.sha256] ?: run {
-                                    while (plainDexLoaders.size >= 10) {
-                                        val oldest = plainDexLoaders.keys.firstOrNull { sha ->
-                                            synchronized(instancesLock) { instances.values.none { it.runtimeSha256 == sha } }
-                                        } ?: break
-                                        plainDexLoaders.remove(oldest)
-                                    }
-                                    DexClassLoader(dexFilePath, codeCacheDir.absolutePath, null, host).also { createdLoader ->
-                                        plainDexLoaders[inspection.sha256] = createdLoader
+                            else if (nativeDirectory == null && !needsProtectedInit) {
+                                synchronized(plainDexLoaders) { plainDexLoaders[inspection.sha256] } ?: run {
+                                    val shardLock = loaderShardLock("plain:${inspection.sha256}")
+                                    synchronized(shardLock) {
+                                        synchronized(plainDexLoaders) { plainDexLoaders[inspection.sha256] } ?: run {
+                                            val createdLoader = DexClassLoader(dexFilePath, codeCacheDir.absolutePath, null, host)
+                                            synchronized(plainDexLoaders) {
+                                                while (plainDexLoaders.size >= 16) {
+                                                    val oldest = plainDexLoaders.keys.firstOrNull { sha ->
+                                                        synchronized(instancesLock) { instances.values.none { it.runtimeSha256 == sha } }
+                                                    } ?: break
+                                                    plainDexLoaders.remove(oldest)
+                                                }
+                                                plainDexLoaders[inspection.sha256] = createdLoader
+                                            }
+                                            createdLoader
+                                        }
                                     }
                                 }
                             }
-                            else synchronized(nativeLoaders) {
-                                nativeLoaders[inspection.sha256] ?: run {
-                                    while (nativeLoaders.size >= 6) {
-                                        val oldest = nativeLoaders.keys.firstOrNull { sha ->
-                                            synchronized(instancesLock) {
-                                                instances.entries.none { (sid, inst) ->
-                                                    inst.runtimeSha256 == sha && (inst.key.isNotEmpty() || proxy.hasLease(sid))
+                            else {
+                                synchronized(nativeLoaders) { nativeLoaders[inspection.sha256] } ?: run {
+                                    val shardLock = loaderShardLock("native:${inspection.sha256}")
+                                    synchronized(shardLock) {
+                                        synchronized(nativeLoaders) { nativeLoaders[inspection.sha256] } ?: run {
+                                            val createdLoader = DexClassLoader(dexFilePath, codeCacheDir.absolutePath, nativeDirectory?.absolutePath, host)
+                                            var cacheableLoader = true
+                                            if (needsProtectedInit) {
+                                                trace("protected-package-init-start")
+                                                val init = runCatching { createdLoader.loadClass("com.github.catvod.spider.Init") }.getOrNull()
+                                                if (init != null && init.classLoader === createdLoader) {
+                                                    runCatching {
+                                                        init.getMethod("init", android.content.Context::class.java)
+                                                            .invoke(null, applicationContext)
+                                                    }.onFailure { rawErr ->
+                                                        val rootErr = (rawErr as? java.lang.reflect.InvocationTargetException)?.targetException ?: rawErr
+                                                        android.util.Log.w(
+                                                            "FreedeskRuntime",
+                                                            "stage=${ProtectedInitStage.INIT_INVOKE} err=${rootErr.javaClass.simpleName} abis=${inspection.nativeAbis.joinToString("/")}"
+                                                        )
+                                                        throw ProtectedInitException(
+                                                            stage = ProtectedInitStage.INIT_INVOKE,
+                                                            message = formatProtectedInitFailure(ProtectedInitStage.INIT_INVOKE, rootErr),
+                                                            cause = rootErr,
+                                                        )
+                                                    }
+                                                    if (inspection.protectedDexExecutable) {
+                                                        val loaded = runCatching { init.getMethod("loader").invoke(null) }.getOrNull()
+                                                        if (loaded !is DexClassLoader) {
+                                                            throw ProtectedInitException(
+                                                                stage = ProtectedInitStage.LOADER_CHECK,
+                                                                message = "保护运行包未建立有效加载器[LOADER_CHECK]",
+                                                            )
+                                                        }
+                                                    } else if (inspection.genericProtectedDexExecutable && inspection.protectedPayload) {
+                                                        val loaderMethod = runCatching { init.getMethod("loader") }.getOrNull()
+                                                        if (loaderMethod != null) {
+                                                            val loaded = runCatching { loaderMethod.invoke(null) as? ClassLoader }.getOrNull()
+                                                            if (loaded == null) {
+                                                                cacheableLoader = false
+                                                                deferNativeLoaderCache = true
+                                                                android.util.Log.w(
+                                                                    "FreedeskRuntime",
+                                                                    "stage=${ProtectedInitStage.LOADER_CHECK} genericProtected secondaryLoader=null siteClassFound=${inspection.siteClassFound}"
+                                                                )
+                                                                if (!inspection.siteClassFound) {
+                                                                    throw ProtectedInitException(
+                                                                        stage = ProtectedInitStage.LOADER_CHECK,
+                                                                        message = "保护壳二级加载器未建立[LOADER_CHECK]",
+                                                                    )
+                                                                }
+                                                            }
+                                                        }
+                                                    }
+                                                } else if (inspection.protectedDexExecutable) {
+                                                    throw ProtectedInitException(
+                                                        stage = ProtectedInitStage.INIT_INVOKE,
+                                                        message = "保护初始化类并非来自已审核运行包[INIT_INVOKE]",
+                                                    )
+                                                }
+                                                trace("protected-package-init-complete")
+                                            }
+                                            if (cacheableLoader) {
+                                                synchronized(nativeLoaders) {
+                                                    while (nativeLoaders.size >= 8) {
+                                                        val oldest = nativeLoaders.keys.firstOrNull { sha ->
+                                                            synchronized(instancesLock) {
+                                                                instances.entries.none { (sid, inst) ->
+                                                                    inst.runtimeSha256 == sha && (inst.key.isNotEmpty() || proxy.hasLease(sid))
+                                                                }
+                                                            }
+                                                        } ?: break
+                                                        nativeLoaders.remove(oldest)
+                                                        secondaryLoaders.remove(oldest)
+                                                        proxyHookCache.remove(oldest)
+                                                    }
+                                                    nativeLoaders[inspection.sha256] = createdLoader
                                                 }
                                             }
-                                        } ?: break
-                                        nativeLoaders.remove(oldest)
-                                    }
-                                    DexClassLoader(dexFilePath, codeCacheDir.absolutePath, nativeDirectory?.absolutePath, host).also { loader ->
-                                        if (needsProtectedInit) {
-                                            trace("protected-package-init-start")
-                                            val init = runCatching { loader.loadClass("com.github.catvod.spider.Init") }.getOrNull()
-                                            if (init != null && init.classLoader === loader) {
-                                                runCatching { init.getMethod("init", android.content.Context::class.java).invoke(null, applicationContext) }
-                                                    .onFailure { if (inspection.protectedDexExecutable || inspection.remoteProtectedDexExecutable) throw it }
-                                                if (inspection.protectedDexExecutable) {
-                                                    require(init.getMethod("loader").invoke(null) is DexClassLoader) { "保护运行包未建立有效加载器" }
-                                                }
-                                            } else if (inspection.protectedDexExecutable) {
-                                                error("保护初始化类并非来自已审核运行包")
-                                            }
-                                            trace("protected-package-init-complete")
+                                            createdLoader
                                         }
-                                        nativeLoaders[inspection.sha256] = loader
                                     }
                                 }
                             }
@@ -362,22 +474,82 @@ class SourceRuntimeService : Service() {
                             if (initMethod != null) {
                                 initMethod.invoke(null, applicationContext)
                             }
-                            // 对标 TVBox / 影视仓：若保护壳或扩展包提供 Init.loader() 二级 ClassLoader，优先用其加载目标 Spider 类。
-                            val secondaryLoader = if (inspection.restrictedDexExecutable) null else runCatching {
-                                val init = loader.loadClass("com.github.catvod.spider.Init")
-                                if (init.classLoader === loader) init.getMethod("loader").invoke(null) as? ClassLoader else null
-                            }.getOrNull()
+                            // 对标 TVBox / 影视仓：缓存保护壳或扩展包的 Init.loader() 二级 ClassLoader，切子源时零反射直出。
+                            val secondaryLoader = if (inspection.restrictedDexExecutable) null else {
+                                secondaryLoaders[inspection.sha256] ?: runCatching {
+                                    val init = loader.loadClass("com.github.catvod.spider.Init")
+                                    if (init.classLoader === loader) init.getMethod("loader").invoke(null) as? ClassLoader else null
+                                }.getOrNull()?.also { secondaryLoaders[inspection.sha256] = it }
+                            }
+                            if (inspection.genericProtectedDexExecutable && inspection.protectedPayload && secondaryLoader == null && !inspection.siteClassFound) {
+                                android.util.Log.w("FreedeskRuntime", "stage=${ProtectedInitStage.LOADER_CHECK} genericProtected secondaryLoader=null")
+                                throw ProtectedInitException(
+                                    stage = ProtectedInitStage.LOADER_CHECK,
+                                    message = "保护壳二级加载器未建立[LOADER_CHECK]",
+                                )
+                            }
                             val spiderLoader = secondaryLoader ?: loader
                             trace("source-class-load-start")
-                            val spiderClass = runCatching { spiderLoader.loadClass(reference.className) }.getOrElse { loader.loadClass(reference.className) }
-                            val dexSpider = spiderClass.getDeclaredConstructor().newInstance() as? Spider ?: error("Spider ABI 不匹配")
+                            val spiderClass = runCatching { spiderLoader.loadClass(reference.className) }
+                                .getOrElse { primaryErr ->
+                                    runCatching { loader.loadClass(reference.className) }.getOrElse { fallbackErr ->
+                                        if (inspection.genericProtectedDexExecutable && inspection.protectedPayload && secondaryLoader == null) {
+                                            throw ProtectedInitException(
+                                                stage = ProtectedInitStage.LOADER_CHECK,
+                                                message = "保护壳二级加载器未建立且一级类加载失败[LOADER_CHECK]",
+                                                cause = fallbackErr,
+                                            )
+                                        }
+                                        throw ProtectedInitException(
+                                            stage = ProtectedInitStage.CLASS_LOAD,
+                                            message = formatProtectedInitFailure(ProtectedInitStage.CLASS_LOAD, primaryErr),
+                                            cause = primaryErr,
+                                        )
+                                    }
+                                }
+                            val dexSpider = runCatching {
+                                spiderClass.getDeclaredConstructor().newInstance() as? Spider
+                            }.getOrElse { err ->
+                                val rootErr = (err as? java.lang.reflect.InvocationTargetException)?.targetException ?: err
+                                throw ProtectedInitException(
+                                    stage = ProtectedInitStage.SPIDER_INIT,
+                                    message = formatProtectedInitFailure(ProtectedInitStage.SPIDER_INIT, rootErr),
+                                    cause = rootErr,
+                                )
+                            } ?: throw ProtectedInitException(
+                                stage = ProtectedInitStage.CLASS_LOAD,
+                                message = "Spider ABI 不匹配[CLASS_LOAD]",
+                            )
                             trace("source-init-start")
                             dexSpider.siteKey = source.siteKey.ifBlank { source.id }
                             dexSpider.initApi(com.github.catvod.crawler.SpiderApi(applicationContext))
-                            dexSpider.init(applicationContext, extendTarget)
+                            runCatching {
+                                dexSpider.init(applicationContext, extendTarget)
+                            }.onFailure { err ->
+                                val rootErr = (err as? java.lang.reflect.InvocationTargetException)?.targetException ?: err
+                                android.util.Log.w("FreedeskRuntime", "stage=${ProtectedInitStage.SPIDER_INIT} err=${rootErr.javaClass.simpleName}")
+                                throw ProtectedInitException(
+                                    stage = ProtectedInitStage.SPIDER_INIT,
+                                    message = formatProtectedInitFailure(ProtectedInitStage.SPIDER_INIT, rootErr),
+                                    cause = rootErr,
+                                )
+                            }
+                            if (deferNativeLoaderCache) {
+                                synchronized(nativeLoaders) {
+                                    if (!nativeLoaders.containsKey(inspection.sha256)) {
+                                        nativeLoaders[inspection.sha256] = loader
+                                    }
+                                }
+                            }
                             trace("source-init-complete")
-                            proxyMethod = if (inspection.restrictedDexExecutable) null else optionalSourceHook(spiderLoader, "com.github.catvod.spider.Proxy", "proxy", Map::class.java)
-                                ?: optionalSourceHook(loader, "com.github.catvod.spider.Proxy", "proxy", Map::class.java)
+                            proxyMethod = if (inspection.restrictedDexExecutable) null else {
+                                proxyHookCache[inspection.sha256]?.method ?: run {
+                                    val found = optionalSourceHook(spiderLoader, "com.github.catvod.spider.Proxy", "proxy", Map::class.java)
+                                        ?: optionalSourceHook(loader, "com.github.catvod.spider.Proxy", "proxy", Map::class.java)
+                                    proxyHookCache[inspection.sha256] = OptionalMethod(found)
+                                    found
+                                }
+                            }
                             dexSpider
                         }
                     }
@@ -395,7 +567,8 @@ class SourceRuntimeService : Service() {
         val opMs = SystemClock.elapsedRealtime() - opStarted
         trace("operation-complete")
         val opName = data.getString("operation").orEmpty()
-        android.util.Log.i("FreedeskRuntime", "op=$opName src=${source.name.take(20)} cold=$initCold initMs=$initMs opMs=$opMs chars=${result.length}")
+        val extraTag = if (opName == "category") " cat=${args.optString("category")} pg=${args.optInt("page", 1)}" else ""
+        android.util.Log.i("FreedeskRuntime", "op=$opName$extraTag src=${source.name.take(20)} cold=$initCold initMs=$initMs opMs=$opMs chars=${result.length}")
         val maxBytes = runtimeReplyByteLimitFor(opName)
         require(result.toByteArray(Charsets.UTF_8).size <= maxBytes) { "来源返回超限，请使用分页" }
         // Recheck approval/config after execution; a revoked result cannot reach UI or playback.
@@ -415,7 +588,15 @@ class SourceRuntimeService : Service() {
             val home = JSONObject(spider.homeContent(source.filterable).ifBlank { "{}" })
             if ((home.optJSONArray("list")?.length() ?: 0) == 0) {
                 val videos = spider.homeVideoContent()
-                if (videos.isNotBlank()) home.put("list", JSONObject(videos).optJSONArray("list"))
+                if (videos.isNotBlank()) {
+                    val videoObj = JSONObject(videos)
+                    home.put("list", videoObj.optJSONArray("list"))
+                    for (metaKey in listOf("page", "pagecount", "pageCount", "total", "limit")) {
+                        if (!home.has(metaKey) && videoObj.has(metaKey) && !videoObj.isNull(metaKey)) {
+                            home.put(metaKey, videoObj.opt(metaKey))
+                        }
+                    }
+                }
             }
             rewriteLocalProxyScheme(home.toString())
         }
@@ -429,6 +610,19 @@ class SourceRuntimeService : Service() {
             } else throw failure
         }
         "search" -> rewriteLocalProxyScheme(spider.searchContent(args.getString("query"), false, args.optInt("page", 1).toString()))
+        "action" -> {
+            val payload = args.optString("action")
+            val raw = try {
+                spider.action(payload)
+            } catch (failure: UnsupportedOperationException) {
+                if (isBaseSpiderUnsupported(failure, "action")) "" else throw failure
+            }
+            rewriteLocalProxyScheme(raw)
+        }
+        "proxyInfo" -> JSONObject()
+            .put("localPort", proxy.localPort)
+            .put("lanHost", com.github.catvod.Proxy.getLanHost())
+            .toString()
         "player" -> {
             val flagLine = args.getString("line")
             val playResult = spiderApiWebTask(spider.playerContent(flagLine, args.getString("url"), ArrayList(source.vipFlags)))
@@ -595,6 +789,103 @@ class SourceRuntimeService : Service() {
         return target.absolutePath
     }
 
+    /** 静默预热整仓共用的 DEX 保护壳与类加载器（不创建具体 Spider、不触发外网爬虫），消除首次进入 4K 子源时的壳冷启延迟。 */
+    private fun warmDexRuntime(source: Source) {
+        val reference = RuntimeReference.from(source)
+        if (reference.profile != Profile.DEX) return
+        if (synchronized(nativeLoaders) { nativeLoaders.containsKey(source.runtimeSha256) } ||
+            synchronized(plainDexLoaders) { plainDexLoaders.containsKey(source.runtimeSha256) }
+        ) return
+        val artifacts = RuntimeArtifacts(this)
+        val expectedFile = artifacts.file(source.runtimeSha256, reference.profile)
+        val cachedDex = synchronized(parsedDexCache) {
+            parsedDexCache[source.runtimeSha256]?.takeIf {
+                expectedFile.isFile &&
+                    it.fileLength == expectedFile.length() &&
+                    it.lastModified == expectedFile.lastModified() &&
+                    !expectedFile.canWrite() &&
+                    java.io.File(it.dexFilePath).isFile &&
+                    (it.nativeDirPath == null || java.io.File(it.nativeDirPath).isDirectory)
+            }
+        }
+        val file = if (cachedDex != null) expectedFile else artifacts.checkedFile(source.runtimeSha256, reference.profile)
+        var rawBytesCache: ByteArray? = null
+        var freshlyParsedDex: RuntimePackage.ParsedArchive? = null
+        fun readRawBytes(): ByteArray = rawBytesCache ?: file.readBytes().also { rawBytesCache = it }
+        val inspection = cachedDex?.archive?.toInspection(reference) ?: run {
+            val parsed = RuntimePackage.parseArchive(readRawBytes())
+            freshlyParsedDex = parsed
+            parsed.toInspection(reference)
+        }
+        if (!inspection.executable || inspection.restrictedDexExecutable) return
+        if (inspection.protectedDexExecutable) ProtectedDexProfiles.validate(source, inspection)
+        if (inspection.eggpDexExecutable) EggpDexProfile.validate(source, inspection)
+        val dexFilePath = cachedDex?.dexFilePath ?: prepareDexLoadableFile(file, readRawBytes(), inspection.sha256)
+        val nativeDirectory = if (cachedDex != null) {
+            cachedDex.nativeDirPath?.let { java.io.File(it) }
+        } else if (inspection.nativeLibraries.isNotEmpty()) {
+            NativeRuntimeFiles(this).prepare(
+                readRawBytes(), inspection.sha256, reference,
+                NativeRuntimeFiles.processAbis().firstOrNull() ?: return,
+            )
+        } else null
+        if (cachedDex == null && freshlyParsedDex != null) {
+            val parsed = freshlyParsedDex!!
+            synchronized(parsedDexCache) {
+                while (parsedDexCache.size >= 12) {
+                    val firstKey = parsedDexCache.keys.firstOrNull() ?: break
+                    parsedDexCache.remove(firstKey)
+                }
+                parsedDexCache[inspection.sha256] = CachedDexPackage(
+                    fileLength = file.length(),
+                    lastModified = file.lastModified(),
+                    archive = parsed,
+                    dexFilePath = dexFilePath,
+                    nativeDirPath = nativeDirectory?.absolutePath,
+                )
+            }
+        }
+        val host = object : ClassLoader(classLoader) {
+            override fun loadClass(name: String, resolve: Boolean): Class<*> {
+                if (name.startsWith("com.freedesk.")) throw ClassNotFoundException("Host business classes are not part of the source ABI")
+                return super.loadClass(name, resolve)
+            }
+        }
+        val needsProtectedInit = inspection.protectedDexExecutable || inspection.genericProtectedDexExecutable || inspection.remoteProtectedDexExecutable
+        val loader = if (nativeDirectory == null && !needsProtectedInit) {
+            val shardLock = loaderShardLock("plain:${inspection.sha256}")
+            synchronized(shardLock) {
+                synchronized(plainDexLoaders) { plainDexLoaders[inspection.sha256] } ?: DexClassLoader(dexFilePath, codeCacheDir.absolutePath, null, host).also { created ->
+                    synchronized(plainDexLoaders) { plainDexLoaders[inspection.sha256] = created }
+                }
+            }
+        } else {
+            val shardLock = loaderShardLock("native:${inspection.sha256}")
+            synchronized(shardLock) {
+                synchronized(nativeLoaders) { nativeLoaders[inspection.sha256] } ?: run {
+                    val created = DexClassLoader(dexFilePath, codeCacheDir.absolutePath, nativeDirectory?.absolutePath, host)
+                    var cacheable = true
+                    if (needsProtectedInit) {
+                        val init = runCatching { created.loadClass("com.github.catvod.spider.Init") }.getOrNull()
+                        if (init != null && init.classLoader === created) {
+                            init.getMethod("init", android.content.Context::class.java).invoke(null, applicationContext)
+                            val loaded = runCatching { init.getMethod("loader").invoke(null) as? ClassLoader }.getOrNull()
+                            if (loaded != null) secondaryLoaders[inspection.sha256] = loaded
+                            else if (inspection.protectedDexExecutable || (inspection.genericProtectedDexExecutable && inspection.protectedPayload)) {
+                                cacheable = false
+                            }
+                        }
+                    }
+                    if (cacheable) {
+                        synchronized(nativeLoaders) { nativeLoaders[inspection.sha256] = created }
+                    }
+                    created
+                }
+            }
+        }
+        syncProxyBridge(loader, com.github.catvod.Proxy.getPort(), com.github.catvod.Proxy.getLanHost())
+    }
+
     private data class CachedDexPackage(
         val fileLength: Long,
         val lastModified: Long,
@@ -603,14 +894,28 @@ class SourceRuntimeService : Service() {
         val nativeDirPath: String?,
     )
 
+    private class OptionalMethod(val method: java.lang.reflect.Method?)
+
     companion object {
-        const val CALL = 1; const val CANCEL = 2
+        const val CALL = 1; const val CANCEL = 2; const val PLAYBACK_STATE = 3
         const val MAX_REPLY_BYTES = RUNTIME_INLINE_REPLY_BYTES
+        private const val EXTERNAL_PLAYBACK_LEASE_MS = 45_000L
         // JNI libraries belong to one class loader. Keep reviewed loaders in LRU order for the process lifetime,
         // including service recreation; source instances and approvals remain separate.
-        private val nativeLoaders = java.util.LinkedHashMap<String, DexClassLoader>(8, 0.75f, true)
-        private val plainDexLoaders = java.util.LinkedHashMap<String, DexClassLoader>(12, 0.75f, true)
-        private val parsedDexCache = java.util.LinkedHashMap<String, CachedDexPackage>(8, 0.75f, true)
+        private val nativeLoaders = java.util.LinkedHashMap<String, DexClassLoader>(10, 0.75f, true)
+        private val plainDexLoaders = java.util.LinkedHashMap<String, DexClassLoader>(16, 0.75f, true)
+        private val parsedDexCache = java.util.LinkedHashMap<String, CachedDexPackage>(12, 0.75f, true)
+        private val secondaryLoaders = java.util.concurrent.ConcurrentHashMap<String, ClassLoader>()
+        private val proxyHookCache = java.util.concurrent.ConcurrentHashMap<String, OptionalMethod>()
+        private val syncedProxyStamps = java.util.concurrent.ConcurrentHashMap<Int, String>()
+        private val quickJsInitialized = java.util.concurrent.atomic.AtomicBoolean(false)
+        private val loaderShardLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
+
+        private fun loaderShardLock(key: String): Any {
+            loaderShardLocks[key]?.let { return it }
+            val created = Any()
+            return loaderShardLocks.putIfAbsent(key, created) ?: created
+        }
     }
 }
 
@@ -628,6 +933,7 @@ internal fun isSafeHostRuntimeMessage(message: String): Boolean {
         "默认解析器已变化", "仓库修订已变化", "来源或批准已变化", "执行批准失效", "执行批准已变化",
         "运行包不属于已批准的可执行档案", "没有返回播放地址", "代理会话已满", "此代理任务需要尚未接入的网页解析",
         "来源返回超限", "正在播放的来源会话已满", "站点缺失", "站点已移除",
+        "保护壳初始化失败", "保护壳二级加载器未建立", "保护运行包", "保护初始化类", "Spider ABI", "已保护当前播放流",
     )
     return safeTokens.any { it in trimmed }
 }
@@ -674,4 +980,21 @@ internal fun optionalSourceHook(loader: ClassLoader, owner: String, name: String
     require(java.lang.reflect.Modifier.isStatic(method.modifiers)) { "来源可选入口必须是静态方法" }
     return method
 }
+
+internal enum class ProtectedInitStage {
+    NATIVE_PREP,
+    INIT_INVOKE,
+    LOADER_CHECK,
+    CLASS_LOAD,
+    SPIDER_INIT,
+}
+
+internal class ProtectedInitException(
+    val stage: ProtectedInitStage,
+    message: String,
+    cause: Throwable? = null,
+) : IllegalStateException(message, cause)
+
+internal fun formatProtectedInitFailure(stage: ProtectedInitStage, err: Throwable): String =
+    "保护壳初始化失败[$stage:${err.javaClass.simpleName}]"
 

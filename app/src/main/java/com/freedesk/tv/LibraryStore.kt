@@ -13,6 +13,8 @@ import org.json.JSONObject
 class FreedeskApplication : android.app.Application(), coil.ImageLoaderFactory {
     override fun onCreate() {
         super.onCreate()
+        NetworkRulesStore.init(this)
+        SkipMemoryStore.init(this)
         // Android 9+ forbids two processes opening the same WebView data directory.
         // Keep source login, the main login profile, and YouTube device verification isolated.
         if (android.os.Build.VERSION.SDK_INT >= 28) {
@@ -20,10 +22,13 @@ class FreedeskApplication : android.app.Application(), coil.ImageLoaderFactory {
             if (suffix == "sources" || suffix == "youtube") android.webkit.WebView.setDataDirectorySuffix(suffix)
         }
     }
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override fun newImageLoader(): coil.ImageLoader = coil.ImageLoader.Builder(this)
         .okHttpClient { HostHttp.images }
         .bitmapConfig(android.graphics.Bitmap.Config.RGB_565)
         .allowHardware(true)
+        .precision(coil.size.Precision.INEXACT)
+        .decoderDispatcher(kotlinx.coroutines.Dispatchers.IO.limitedParallelism(3))
         .respectCacheHeaders(false)
         .eventListener(object : coil.EventListener {
             override fun onError(request: coil.request.ImageRequest, result: coil.request.ErrorResult) {

@@ -1356,4 +1356,45 @@ class OptimizationFixesTest {
         val prioritized = prioritizeVodFallbackLines(media, "夸夸原畫", media.lines[0].episodes[0])
         assertEquals(listOf("BD5播放", "讯蕾原畫"), prioritized.map { it.first })
     }
+
+    @Test fun vodStartupHttp404SkipsReconnectAndExhaustedMidstreamReconnectTriggersLineFallback() {
+        // 首帧 404 且存在备用线路：直接跳过原位重连，立即进入自动换线，避免死磕坏链
+        assertTrue(shouldSkipVodReconnectForLineFallback(
+            currentPositionMs = 0L,
+            hasFallbackLines = true,
+            errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+            unrecognizedContainer = false,
+            httpStatus = 404,
+            unresolvableHost = false,
+        ))
+        // 首帧瞬时连接超时：先允许原位重连，不直接跳过
+        assertFalse(shouldSkipVodReconnectForLineFallback(
+            currentPositionMs = 0L,
+            hasFallbackLines = true,
+            errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+            unrecognizedContainer = false,
+            httpStatus = null,
+            unresolvableHost = false,
+        ))
+        // 播放中途（pos > 0）遇到断流：先原位重连，重连耗尽后自动带进度换线续播
+        assertFalse(shouldFallbackVodLineAfterError(
+            currentPositionMs = 120_000L,
+            startupLineFallbackEligible = false,
+            reconnectExhausted = false,
+            errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+        ))
+        assertTrue(shouldFallbackVodLineAfterError(
+            currentPositionMs = 120_000L,
+            startupLineFallbackEligible = false,
+            reconnectExhausted = true,
+            errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+        ))
+        // 解码器错误（4000..4999）不属于网络/清单断流换线条件（走画质/软解降档）
+        assertFalse(shouldFallbackVodLineAfterError(
+            currentPositionMs = 120_000L,
+            startupLineFallbackEligible = false,
+            reconnectExhausted = true,
+            errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+        ))
+    }
 }

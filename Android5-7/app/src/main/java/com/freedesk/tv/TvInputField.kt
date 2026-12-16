@@ -7,8 +7,14 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.*
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.key.*
 import androidx.compose.ui.input.InputMode
 import androidx.compose.ui.platform.*
@@ -47,9 +53,31 @@ import androidx.tv.material3.Text
         if (editing) { editor.requestFocus(); keyboard?.show() }
         else if (returning) { withFrameNanos { }; browse.requestFocus(); if (nextPending) manager.moveFocus(FocusDirection.Next) else if (donePending) completed?.invoke(); returning = false; nextPending = false; donePending = false }
     }
+    val palette = LocalTvPalette.current
+    val lowPower = LocalTvDisplay.current.lowPower
+    val activeFocus = focused && LocalWindowInfo.current.isWindowFocused
+    val bgBrush = when {
+        lowPower && activeFocus -> palette.focusedSolidBrush
+        lowPower -> palette.surfaceSolidBrush
+        activeFocus || editing -> palette.focusedCardBrush
+        else -> palette.surfaceCardBrush
+    }
     Box(modifier.focusRequester(browse).onFocusChanged { focused = it.hasFocus }
-        .border(2.dp, if (focused && LocalWindowInfo.current.isWindowFocused) FocusOutline else ControlOutline, RoundedCornerShape(12.dp))
-        .background(Surface, RoundedCornerShape(12.dp))
+        .clip(TvCardShape)
+        .background(brush = bgBrush)
+        .drawWithContent {
+            drawContent()
+            val strokePx = (if (activeFocus || editing) 2.2.dp else 1.2.dp).toPx()
+            val inset = strokePx / 2f
+            val radiusPx = 12.dp.toPx()
+            drawRoundRect(
+                brush = if (activeFocus || editing) palette.focusRimBrush else palette.subtleRimBrush,
+                topLeft = Offset(inset, inset),
+                size = Size(size.width - strokePx, size.height - strokePx),
+                cornerRadius = CornerRadius(radiusPx, radiusPx),
+                style = Stroke(width = strokePx),
+            )
+        }
         .onPreviewKeyEvent { event ->
             if (event.key == consumeKey) {
                 if (event.type == KeyEventType.KeyUp) consumeKey = null
@@ -61,7 +89,7 @@ import androidx.tv.material3.Text
                 true
             } else false
         }
-        .clickable { editing = true }.padding(16.dp)) {
+        .clickable { editing = true }.padding(horizontal = 16.dp, vertical = 12.dp)) {
         if (editing) BasicTextField(value, change, Modifier.fillMaxWidth().focusRequester(editor),
             cursorBrush = SolidColor(FocusOutline),
             textStyle = TextStyle(color = Ink, fontSize = maxOf(20f, 20 * uiScale).sp), singleLine = true,
@@ -70,10 +98,11 @@ import androidx.tv.material3.Text
                 autoCorrectEnabled = !password && keyboardType != KeyboardType.Uri, imeAction = imeAction),
             keyboardActions = KeyboardActions(onNext = { stop(true) }, onDone = { stop(done = true) }, onSearch = { stop(done = true) }),
             decorationBox = { inner -> Box { if (value.isBlank()) Text(hint, color = Muted, fontSize = 20.sp); inner() } })
-        else Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        else Row(Modifier.fillMaxWidth(), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Text(if (value.isBlank()) hint else if (password) "•".repeat(value.length.coerceAtMost(24)) else value,
-                color = if (value.isBlank()) Muted else Ink, fontSize = 20.sp, maxLines = 2)
-            if (focused) Text("确认编辑 · 返回结束编辑", color = Muted, fontSize = 16.sp)
+                modifier = Modifier.weight(1f),
+                color = if (value.isBlank()) Muted else Ink, fontSize = 20.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
+            if (activeFocus) TvLabel("按确认键编辑", color = Muted, fontSize = 14.sp, maxLines = 1)
         }
     }
 }

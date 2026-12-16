@@ -47,13 +47,17 @@ internal fun sourcePlaybackFailure(source: Source, failure: Exception): SourcePl
     val stage = when {
         source.kind == 3 && !source.runtimeApproved -> PlaybackFailureStage.RUNTIME_GATE
         msg.contains("档案") || msg.contains("批准") || msg.contains("摘要") -> PlaybackFailureStage.RUNTIME_GATE
-        msg.contains("初始化") -> PlaybackFailureStage.SPIDER_INIT
+        msg.contains("初始化") || msg.contains("保护壳") || msg.contains("保护运行包") || msg.contains("保护初始化类") || msg.contains("Spider ABI") -> PlaybackFailureStage.SPIDER_INIT
         msg.contains("嗅探") -> PlaybackFailureStage.WEB_SNIFF
         msg.contains("代理") -> PlaybackFailureStage.PROXY_LEASE
         else -> PlaybackFailureStage.PLAYER_CONTENT
     }
     val safeDetail = when {
         stage == PlaybackFailureStage.RUNTIME_GATE -> stage.label
+        msg.contains("保护壳初始化失败[") || msg.contains("保护壳二级加载器未建立[") ||
+            msg.contains("保护运行包未建立有效加载器[") || msg.contains("保护初始化类并非来自已审核运行包[") ||
+            msg.contains("Spider ABI 不匹配[") ->
+            msg.substringAfterLast(" · ").take(100)
         failure is kotlinx.coroutines.TimeoutCancellationException ||
             failure is java.net.SocketTimeoutException ||
             msg.contains("超时") -> "来源解析超时，请重试或更换线路"

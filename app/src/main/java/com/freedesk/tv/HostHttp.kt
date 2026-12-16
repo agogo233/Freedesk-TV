@@ -69,37 +69,119 @@ internal object PosterUrlPolicy {
     }
 }
 
-/** 优先尝试 IPv4 且带进程内 120 秒正缓存 / 15 秒负缓存，规避电视盒子半通 IPv6 黑洞与重复系统 DNS 查询阻塞。 */
+/**
+ * 智能 DNS 解析器（双进程共享）：
+ * 解析顺序：配置 hosts 映射 → 进程内 120s 缓存 → 配置/内置 RFC 8484 DoH 安全 DNS → IPv4 优先系统 DNS 兜底。
+ */
 internal object Ipv4FirstDns : Dns {
-    private const val POSITIVE_TTL_MS = 120_000L
+    private const val POSITIVE_TTL_MS = 300_000L
     private const val NEGATIVE_TTL_MS = 3_000L
     private data class CacheEntry(val addresses: List<InetAddress>, val expiresAt: Long, val failure: Throwable? = null)
     private val cache = ConcurrentHashMap<String, CacheEntry>()
+    private val hostLocks = ConcurrentHashMap<String, Any>()
 
-    override fun lookup(hostname: String): List<InetAddress> {
-        val key = hostname.lowercase()
+    fun clearCache() {
+        cache.clear()
+    }
+
+    override fun lookup(hostname: String): List<InetAddress> = lookupInternal(hostname, depth = 0)
+
+    private fun hostLock(key: String): Any {
+        hostLocks[key]?.let { return it }
+        if (hostLocks.size > 512) hostLocks.clear()
+        val created = Any()
+        return hostLocks.putIfAbsent(key, created) ?: created
+    }
+
+    private fun lookupInternal(hostname: String, depth: Int): List<InetAddress> {
+        val key = hostname.trim().lowercase().trimEnd('.')
+        if (key.isEmpty()) return Dns.SYSTEM.lookup(hostname)
+
+        // 1. 配置 hosts 精确/通配映射（优先级最高，支持 IP 或别名域名递归解析）
+        if (depth < 3) {
+            val mappedTargets = NetworkRulesStore.lookupHostMappings(key)
+            if (mappedTargets.isNotEmpty()) {
+                val resolved = mutableListOf<InetAddress>()
+                for (target in mappedTargets) {
+                    if (NetworkRuleParser.isLiteralIp(target)) {
+                        runCatching { InetAddress.getByName(target) }.getOrNull()?.let { resolved += it }
+                    } else if (!target.equals(key, ignoreCase = true)) {
+                        runCatching { lookupInternal(target, depth + 1) }.getOrNull()?.let { resolved += it }
+                    }
+                }
+                if (resolved.isNotEmpty()) return orderIpv4First(resolved.distinct())
+            }
+        }
+
         val now = android.os.SystemClock.elapsedRealtime()
         val cached = cache[key]
         if (cached != null && now < cached.expiresAt) {
             cached.failure?.let { throw it }
             return cached.addresses
         }
-        return try {
-            val all = Dns.SYSTEM.lookup(hostname)
-            val ordered = if (all.size <= 1) all else {
-                val v4 = all.filterIsInstance<Inet4Address>()
-                if (v4.isEmpty() || v4.size == all.size) all else v4 + all.filterNot { it is Inet4Address }
+
+        // 同域名并发解析去重：避免页面同时加载多张同域海报时重复触发 DNS / DoH 解析风暴
+        return synchronized(hostLock(key)) {
+            val nowLocked = android.os.SystemClock.elapsedRealtime()
+            val fresh = cache[key]
+            if (fresh != null && nowLocked < fresh.expiresAt) {
+                fresh.failure?.let { throw it }
+                return@synchronized fresh.addresses
             }
-            if (cache.size > 256) cache.clear()
-            cache[key] = CacheEntry(ordered, now + POSITIVE_TTL_MS)
-            ordered
-        } catch (error: Throwable) {
-            if (cached != null) return cached.addresses
-            if (error is java.net.UnknownHostException) {
-                cache[key] = CacheEntry(emptyList(), now + NEGATIVE_TTL_MS, error)
+
+            val dohEnabled = NetworkRulesStore.isDohEnabled()
+            val configuredDoh = if (dohEnabled) NetworkRulesStore.dohEndpoints() else emptyList()
+            val canUseDoh = dohEnabled && '.' in key && !key.endsWith(".local") && !key.endsWith(".lan") && !NetworkRuleParser.isLiteralIp(key)
+
+            // 2. 始终以本地系统 DNS（5~20ms）作为第一快路径，彻底避免订阅中的国外被墙 DoH 节点拖死正常国内域名；
+            //    仅当系统 DNS 返回污染黑洞 IP 或解析失败时，才自动启用阿里/DNSPod 双路竞速安全 DoH 兜底！
+            try {
+                val all = Dns.SYSTEM.lookup(hostname)
+                val valid = all.filterNot { isSinkholeAddress(it) }
+                if (valid.isEmpty() && canUseDoh) {
+                    val fallback = LightweightDohResolver.resolve(key, configuredDoh)
+                    if (fallback.isNotEmpty()) {
+                        val ordered = orderIpv4First(fallback)
+                        rememberPositive(key, ordered, nowLocked)
+                        return@synchronized ordered
+                    }
+                }
+                val ordered = orderIpv4First(valid.ifEmpty { all })
+                rememberPositive(key, ordered, nowLocked)
+                ordered
+            } catch (error: Throwable) {
+                if (canUseDoh) {
+                    val fallback = LightweightDohResolver.resolve(key, configuredDoh)
+                    if (fallback.isNotEmpty()) {
+                        val ordered = orderIpv4First(fallback)
+                        rememberPositive(key, ordered, nowLocked)
+                        return@synchronized ordered
+                    }
+                }
+                if (fresh != null && fresh.addresses.isNotEmpty()) return@synchronized fresh.addresses
+                if (error is java.net.UnknownHostException) {
+                    cache[key] = CacheEntry(emptyList(), nowLocked + NEGATIVE_TTL_MS, error)
+                }
+                throw error
             }
-            throw error
         }
+    }
+
+    private fun orderIpv4First(all: List<InetAddress>): List<InetAddress> {
+        if (all.size <= 1) return all
+        val v4 = all.filterIsInstance<Inet4Address>()
+        return if (v4.isEmpty() || v4.size == all.size) all else v4 + all.filterNot { it is Inet4Address }
+    }
+
+    private fun isSinkholeAddress(address: InetAddress): Boolean {
+        if (address !is Inet4Address) return false
+        val b = address.address
+        return b.size == 4 && b[0].toInt() == 0 && b[1].toInt() == 0 && b[2].toInt() == 0 && b[3].toInt() == 0
+    }
+
+    private fun rememberPositive(key: String, ordered: List<InetAddress>, now: Long) {
+        if (cache.size > 256) cache.clear()
+        cache[key] = CacheEntry(ordered, now + POSITIVE_TTL_MS)
     }
 }
 
@@ -163,8 +245,9 @@ internal object HostHttp {
     val images = OkHttpClient.Builder()
         .connectionPool(imagePool)
         .dispatcher(Dispatcher().apply {
-            maxRequests = 48
-            maxRequestsPerHost = 10
+            // 32 位盒子并发上限收口，避免海报墙快速滚动时大量并发解码抢占 UI 线程
+            maxRequests = 20
+            maxRequestsPerHost = 6
         })
         .dns(Ipv4FirstDns)
         .followRedirects(true)
@@ -310,23 +393,80 @@ internal object HostHttp {
     internal fun mediaFollowRedirect(current: String, location: String?, status: Int, headers: Map<String, String>, method: String = "GET"): SourceHttpRedirects.Next {
         require(status in setOf(301, 302, 303, 307, 308)) { "不支持的重定向状态" }
         require(!location.isNullOrBlank()) { "重定向地址缺失" }
-        val next = CatalogParser.httpUrl(location, current)
+        val sanitizedLoc = location.trim().replace(" ", "%20")
+        val next = CatalogParser.httpUrl(sanitizedLoc, current)
         val nextMethod = if (method == "POST" && status in setOf(301, 302, 303)) "GET" else method
-        // 播放媒体 GET/HEAD 允许网盘 CDN 从 HTTPS 302 至运营商 HTTP 加速节点，但严格剥离全部 Cookie/Authorization 等敏感头。
+        // 播放媒体 GET/HEAD 允许网盘 CDN / 直播反代从 HTTPS 302 至运营商 HTTP 加速节点，但严格剥离全部 Cookie/Authorization 等敏感头。
         val forwarded = mediaScopedHeaders(current, next, headers, nextMethod)
             .filterKeys { nextMethod == method || it.lowercase() !in mediaBodyHeaders }
         return SourceHttpRedirects.Next(next, forwarded, nextMethod)
     }
 
+    /**
+     * 直播流专用共享 OkHttpClient 单例（严禁每次换台重建 Client 与 Dispatcher）：
+     * - 快速失败超时：connect=4.5s / read=7s，确保死链极速切入备选线路；
+     * - 强制 HTTP/1.1：避免国内老旧广电/反代网关 HTTP/2 长推流触发 PROTOCOL_ERROR 断流；
+     * - 独立宽松 TLS：仅限直播媒体播放，兼容自签/过期/IP 直连节点（与主业务/更新接口严格隔离）。
+     */
+    private val livePlaybackSingleton: OkHttpClient by lazy {
+        val builder = OkHttpClient.Builder()
+            .connectionPool(mediaPool)
+            .dns(Ipv4FirstDns)
+            .protocols(listOf(okhttp3.Protocol.HTTP_1_1))
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .retryOnConnectionFailure(true)
+            .connectTimeout(4500, TimeUnit.MILLISECONDS)
+            .readTimeout(7000, TimeUnit.MILLISECONDS)
+            .writeTimeout(7000, TimeUnit.MILLISECONDS)
+            .callTimeout(0, TimeUnit.SECONDS)
+        runCatching {
+            val trustAll = object : javax.net.ssl.X509TrustManager {
+                override fun checkClientTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) = Unit
+                override fun checkServerTrusted(chain: Array<out java.security.cert.X509Certificate>?, authType: String?) = Unit
+                override fun getAcceptedIssuers(): Array<java.security.cert.X509Certificate> = emptyArray()
+            }
+            val sslCtx = javax.net.ssl.SSLContext.getInstance("TLS")
+            sslCtx.init(null, arrayOf<javax.net.ssl.TrustManager>(trustAll), java.security.SecureRandom())
+            builder.sslSocketFactory(sslCtx.socketFactory, trustAll)
+            builder.hostnameVerifier { _, _ -> true }
+        }
+        builder.addInterceptor { chain ->
+            var request = chain.request()
+            try {
+                var hops = 0
+                while (true) {
+                    val response = chain.proceed(request)
+                    if (response.code !in setOf(301, 302, 303, 307, 308)) return@addInterceptor response
+                    val next = try {
+                        if (++hops > 8) throw IOException("直播重定向过多")
+                        mediaFollowRedirect(request.url.toString(), response.header("Location"), response.code, request.headers.toMap(), request.method)
+                    } finally { response.close() }
+                    val nextHeaders = canonicalMediaHeaders(next.headers)
+                    request = request.newBuilder().url(next.url)
+                        .headers(okhttp3.Headers.headersOf(*nextHeaders.flatMap { listOf(it.key, it.value) }.toTypedArray()))
+                        .method(next.method, if (next.method in setOf("GET", "HEAD")) null else request.body).build()
+                }
+                @Suppress("UNREACHABLE_CODE") error("Unreachable")
+            } catch (failure: IllegalArgumentException) { throw IOException(failure.message, failure) }
+        }.build()
+    }
+
     @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
-    fun playbackFactory(rootUrl: String, headers: Map<String, String>): OkHttpDataSource.Factory {
-        val anchor = runCatching { CatalogParser.httpUrl(rootUrl) }.getOrNull()
+    fun livePlaybackFactory(headers: Map<String, String>): OkHttpDataSource.Factory {
         val normalizedDefaults = canonicalMediaHeaders(headers)
-        val defaultUserAgent = normalizedDefaults["User-Agent"]?.takeIf { it.isNotBlank() } ?: "Freedesk-TV/1.0.0"
+        val defaultUserAgent = normalizedDefaults["User-Agent"]?.takeIf { it.isNotBlank() } ?: "okhttp/4.12.0"
         val defaultProperties = normalizedDefaults.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        return OkHttpDataSource.Factory(livePlaybackSingleton)
+            .setUserAgent(defaultUserAgent)
+            .setDefaultRequestProperties(defaultProperties)
+    }
+
+    internal fun playbackClient(rootUrl: String): OkHttpClient {
+        val anchor = runCatching { CatalogParser.httpUrl(rootUrl) }.getOrNull()
         // 4K 原盘/网盘多线程本地代理（如 GoProxy）首包缓冲或跨文件尾寻址 moov 常需 15–30 秒，
         // 绝不可复用目录客户端 12 秒 readTimeout 导致每隔 12 秒误杀连接循环重试。
-        val client = OkHttpClient.Builder()
+        return OkHttpClient.Builder()
             .connectionPool(mediaPool)
             .dns(Ipv4FirstDns)
             .followRedirects(false)
@@ -367,6 +507,14 @@ internal object HostHttp {
                     @Suppress("UNREACHABLE_CODE") error("Unreachable")
                 } catch (failure: IllegalArgumentException) { throw IOException(failure.message, failure) }
             }.build()
+    }
+
+    @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
+    fun playbackFactory(rootUrl: String, headers: Map<String, String>): OkHttpDataSource.Factory {
+        val normalizedDefaults = canonicalMediaHeaders(headers)
+        val defaultUserAgent = normalizedDefaults["User-Agent"]?.takeIf { it.isNotBlank() } ?: "Freedesk-TV/1.0.0"
+        val defaultProperties = normalizedDefaults.filterKeys { !it.equals("User-Agent", ignoreCase = true) }
+        val client = playbackClient(rootUrl)
         return OkHttpDataSource.Factory(client)
             .setUserAgent(defaultUserAgent)
             .setDefaultRequestProperties(defaultProperties)
