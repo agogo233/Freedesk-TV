@@ -36,9 +36,9 @@
 
 ---
 
-## 软件真实截图
+## 软件真实截图（V2.0.0）
 
-以下截图采集自电视盒子真机（`1920×1080`，接口地址与局域网 IP 已作示例脱敏处理）：
+以下截图均采集自电视盒子真机运行 **`V2.0.0` 正式版**（`1920×1080`，黑金曜石液态玻璃主题；接口地址与局域网 IP 已作示例脱敏处理）：
 
 ### 1. 影视海报墙主界面
 ![影视海报墙主界面](docs/assets/screenshots/01-vod-home.png)
@@ -46,14 +46,20 @@
 ### 2. 宽屏 3 列切源弹窗（自动聚焦当前子源）
 ![宽屏 3 列切源弹窗](docs/assets/screenshots/02-source-picker.png)
 
-### 3. 影片详情、多线路切换与剧集选择
+### 3. 影片详情、多线路清晰度切换与剧集选择
 ![影片详情与多线路选集](docs/assets/screenshots/03-detail-lines.png)
 
-### 4. 来源管理、仓库管理与一键运行包预检
+### 4. 左源右图双栏多源聚合搜索
+![双栏多源聚合搜索](docs/assets/screenshots/07-search-dual-pane.png)
+
+### 5. 来源管理、仓库管理与一键运行包预检
 ![来源管理与仓库管理](docs/assets/screenshots/04-sources-import.png)
 
-### 5. 手机扫码远程助手与配置推送
+### 6. 免码手机扫码远程助手与配置推送
 ![手机扫码远程助手与配置推送](docs/assets/screenshots/05-qr-pairing.png)
+
+### 7. 六大主题外观与设置中心（旗舰液态玻璃 + 四季纯色）
+![六大主题外观与设置中心](docs/assets/screenshots/06-themes-settings.png)
 
 ---
 
