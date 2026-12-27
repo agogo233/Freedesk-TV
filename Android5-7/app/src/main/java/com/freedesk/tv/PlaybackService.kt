@@ -66,6 +66,10 @@ class PlaybackService : MediaSessionService() {
     private val qualityCandidateIndices = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private val leaseFailureCounts = java.util.concurrent.ConcurrentHashMap<String, Int>()
     private var vodRecoveryJob: Job? = null
+    private val dvP7CircuitBrokenMediaIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private val dvP7RetriedToP8MediaIds = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    private var dvFirstFrameWatchJob: Job? = null
+    private var reloadDvAtCurrentPos: ((String) -> Unit)? = null
     private val loadTiming = PlaybackLoadTiming()
     private data class LeaseOwner(val source: Source, val created: Long, @Volatile var used: Boolean = false, @Volatile var retiredAt: Long = 0L)
     private val runtimeLeases = java.util.concurrent.ConcurrentHashMap<String, LeaseOwner>()
@@ -301,7 +305,7 @@ class PlaybackService : MediaSessionService() {
     override fun onCreate() {
         super.onCreate()
         store = (application as FreedeskApplication).library
-        ParserHealthMemory.attachStore(java.io.File(cacheDir, "parser-health-v1.json"))
+        ParserHealthMemory.attachStoreAsync(java.io.File(cacheDir, "parser-health-v1.json"))
         val sourceFactory = DefaultMediaSourceFactory(this)
         val perSourceFactory = object : androidx.media3.exoplayer.source.MediaSource.Factory by sourceFactory {
             override fun createMediaSource(mediaItem: MediaItem): androidx.media3.exoplayer.source.MediaSource {
@@ -372,13 +376,52 @@ class PlaybackService : MediaSessionService() {
                 val tsFlags = androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS or
                     androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_ALLOW_NON_IDR_KEYFRAMES or
                     androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory.FLAG_DETECT_ACCESS_UNITS
+                val isMusicDomain = media?.domain == "music"
+                val dvConfigProvider: (() -> DolbyVisionInterceptConfig)? = if (!isMusicDomain) {
+                    val dvMediaId = mediaItem.mediaId
+                    DvRuntimeTracker.reset(dvMediaId)
+                    DvDynamicL1Bus.queue.clear()
+                    val caps = queryDolbyVisionDeviceCaps(this@PlaybackService)
+                    val p7Mode = DolbyVisionP7Mode.fromKey(prefs[PlaybackPreferences.dolbyVisionP7Mode])
+                    val removeL5 = prefs[PlaybackPreferences.dolbyVisionRemoveL5]
+                    val hdrMode = HdrColorMode.fromKey(prefs[PlaybackPreferences.hdrColorMode])
+                    val hwHdrToSdr = isCurrentDeviceHardwareHdrToSdr()
+                    val route = decideDolbyVisionP7Route(
+                        caps = caps,
+                        userP7Mode = p7Mode,
+                        userHdrColorMode = hdrMode,
+                        nativeRpuAvailable = DoviRpuEngine.isNativeAvailable,
+                        isCircuitBroken = dvMediaId in dvP7CircuitBrokenMediaIds,
+                        preferConvertAfterP7Retry = dvMediaId in dvP7RetriedToP8MediaIds,
+                        hasHardwareHdrToSdr = hwHdrToSdr,
+                    )
+                    val snoopL1 = hdrMode == HdrColorMode.FORCE_SDR ||
+                        (!hwHdrToSdr && !caps.displaySupportsDv && !caps.displaySupportsHdr10 && hdrMode != HdrColorMode.PASSTHROUGH)
+                    val cfg = DolbyVisionInterceptConfig(
+                        mediaId = dvMediaId,
+                        route = route,
+                        removeL5 = removeL5,
+                        snoopL1ForSingleLayer = snoopL1,
+                        backend = DoviRpuEngine,
+                        l1Queue = DvDynamicL1Bus.queue,
+                        onCircuitBreak = { reason ->
+                            if (dvMediaId.isNotBlank() && dvP7CircuitBrokenMediaIds.add(dvMediaId)) {
+                                scope.launch {
+                                    reloadDvAtCurrentPos?.invoke("双层杜比异常（$reason），已自动切至 4K HDR10 基础层播放")
+                                }
+                            }
+                        },
+                    )
+                    ({ cfg })
+                } else null
                 val extractorsFactory = if (isoTarget || m2tsTarget) {
-                    buildBlurayExtractorsFactory()
+                    buildBlurayExtractorsFactory(dvConfigProvider)
                 } else {
-                    androidx.media3.extractor.DefaultExtractorsFactory().apply {
+                    val base = androidx.media3.extractor.DefaultExtractorsFactory().apply {
                         setTsExtractorFlags(tsFlags)
                         setTsExtractorTimestampSearchBytes(2 * 1024 * 1024)
                     }
+                    if (dvConfigProvider != null) DolbyVisionExtractorsFactory(base, dvConfigProvider) else base
                 }
                 val effectiveItem = when {
                     isoTarget -> rewrittenItem.buildUpon().setMimeType(androidx.media3.common.MimeTypes.VIDEO_MP2T).build()
@@ -432,6 +475,26 @@ class PlaybackService : MediaSessionService() {
             .setMediaSourceFactory(perSourceFactory)
             .setAudioAttributes(AudioAttributes.Builder().setUsage(C.USAGE_MEDIA).setContentType(C.AUDIO_CONTENT_TYPE_MOVIE).build(), true)
             .setHandleAudioBecomingNoisy(true).build()
+        fun reloadCurrentDvPipeline(noticeMsg: String) {
+            val idx = player.currentMediaItemIndex
+            val cur = player.currentMediaItem ?: return
+            if (idx !in 0 until player.mediaItemCount) return
+            val savedPos = player.currentPosition.coerceAtLeast(0L)
+            val updated = if (noticeMsg.isNotBlank()) {
+                cur.buildUpon().setMediaMetadata(
+                    cur.mediaMetadata.buildUpon().setExtras(Bundle(cur.mediaMetadata.extras).apply {
+                        putString("nextNotice", noticeMsg)
+                    }).build(),
+                ).build()
+            } else cur
+            val rebuiltQueue = (0 until player.mediaItemCount).map { pos ->
+                if (pos == idx) updated else player.getMediaItemAt(pos)
+            }
+            player.setMediaItems(rebuiltQueue, idx, savedPos)
+            player.prepare()
+            player.play()
+        }
+        reloadDvAtCurrentPos = ::reloadCurrentDvPipeline
         fun liveRoutes(): LiveRouting = liveRouting
             ?: LiveRouting(this, store, player, scope, ::readPlaybackMedia).also { liveRouting = it }
         equalizer = MusicEqualizer(this)
@@ -458,6 +521,8 @@ class PlaybackService : MediaSessionService() {
                 renderedMediaId = if (!eventTime.timeline.isEmpty && eventTime.windowIndex in 0 until eventTime.timeline.windowCount)
                     eventTime.timeline.getWindow(eventTime.windowIndex, androidx.media3.common.Timeline.Window()).mediaItem.mediaId else ""
                 renderedAt = renderTimeMs
+                dvFirstFrameWatchJob?.cancel()
+                dvFirstFrameWatchJob = null
                 loadTiming.frame(renderedMediaId, renderTimeMs)
                 liveRouting?.frame(renderedMediaId, renderTimeMs)
             }
@@ -595,12 +660,13 @@ class PlaybackService : MediaSessionService() {
                             add(SessionCommand(PREFETCH_PLAYBACK, Bundle.EMPTY))
                             add(SessionCommand(EDIT_MUSIC_QUEUE, Bundle.EMPTY))
                             add(SessionCommand(LIVE_ROUTE_ACTION, Bundle.EMPTY))
+                            add(SessionCommand(RELOAD_DV_PIPELINE, Bundle.EMPTY))
                             add(SessionCommand(MUSIC_EQUALIZER_STATUS, Bundle.EMPTY)); add(SessionCommand(MUSIC_EQUALIZER_SET, Bundle.EMPTY))
                         }
                     }.build()).setAvailablePlayerCommands(result.availablePlayerCommands).build()
             }
             override fun onCustomCommand(session: MediaSession, controller: MediaSession.ControllerInfo, command: SessionCommand, args: Bundle): ListenableFuture<SessionResult> {
-                if (command.customAction !in setOf(ENQUEUE_MUSIC, RESTORE_MUSIC, PLAYBACK_DIAGNOSTICS, STOP_VIDEO_PLAYBACK, PREFETCH_PLAYBACK, EDIT_MUSIC_QUEUE, MUSIC_EQUALIZER_STATUS, MUSIC_EQUALIZER_SET, LIVE_ROUTE_ACTION) || controller.packageName != packageName)
+                if (command.customAction !in setOf(ENQUEUE_MUSIC, RESTORE_MUSIC, PLAYBACK_DIAGNOSTICS, STOP_VIDEO_PLAYBACK, PREFETCH_PLAYBACK, EDIT_MUSIC_QUEUE, MUSIC_EQUALIZER_STATUS, MUSIC_EQUALIZER_SET, LIVE_ROUTE_ACTION, RELOAD_DV_PIPELINE) || controller.packageName != packageName)
                     return Futures.immediateFuture(SessionResult(SessionResult.RESULT_ERROR_NOT_SUPPORTED))
                 if (command.customAction == PREFETCH_PLAYBACK) {
                     scope.launch(Dispatchers.IO) {
@@ -646,6 +712,18 @@ class PlaybackService : MediaSessionService() {
                 scope.launch {
                     try {
                         musicReady.await()
+                        if (command.customAction == RELOAD_DV_PIPELINE) {
+                            val curId = player.currentMediaItem?.mediaId.orEmpty()
+                            if (curId.isNotBlank()) {
+                                dvP7CircuitBrokenMediaIds.remove(curId)
+                                dvP7RetriedToP8MediaIds.remove(curId)
+                            }
+                            dvFirstFrameWatchJob?.cancel()
+                            dvFirstFrameWatchJob = null
+                            reloadCurrentDvPipeline("")
+                            result.set(SessionResult(SessionResult.RESULT_SUCCESS))
+                            return@launch
+                        }
                         if (command.customAction == STOP_VIDEO_PLAYBACK) {
                             // 退出播放必须立即响应：立刻取消卡住的慢解析任务，绝不死等 awaitNativeMediaChange()。
                             pendingMediaJob?.cancel(); pendingMediaJob = null
@@ -922,11 +1000,36 @@ class PlaybackService : MediaSessionService() {
             }
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_ENDED) player.currentMediaItem?.takeIf { it.mediaMetadata.extras?.getBoolean("removeAfterPlay") == true }?.let { removeSong(it.mediaId) }
+                if (state == Player.STATE_READY && player.playWhenReady) {
+                    val curId = player.currentMediaItem?.mediaId.orEmpty()
+                    val dvSnap = DvRuntimeTracker.snapshot()
+                    val userP7 = DolbyVisionP7Mode.fromKey(playbackPreferences[PlaybackPreferences.dolbyVisionP7Mode])
+                    if (curId.isNotBlank() && dvSnap.mediaId == curId && dvSnap.activeRoute == DolbyVisionP7Route.PASSTHROUGH_P7 &&
+                        userP7 == DolbyVisionP7Mode.AUTO && renderedMediaId != curId && dvFirstFrameWatchJob == null
+                    ) {
+                        dvFirstFrameWatchJob = scope.launch {
+                            delay(3_000L)
+                            if (player.currentMediaItem?.mediaId == curId && renderedMediaId != curId && player.playWhenReady) {
+                                if (DoviRpuEngine.isNativeAvailable && dvP7RetriedToP8MediaIds.add(curId)) {
+                                    reloadCurrentDvPipeline("设备不兼容原生 P7，已自动转为 P8.1 杜比视界")
+                                } else if (dvP7CircuitBrokenMediaIds.add(curId)) {
+                                    DvRuntimeTracker.update { it.copy(circuitBroken = true) }
+                                    reloadCurrentDvPipeline("设备杜比硬解无画面，已自动切至 4K HDR10 基础层播放")
+                                }
+                            }
+                        }
+                    }
+                } else if (state == Player.STATE_IDLE || state == Player.STATE_ENDED) {
+                    dvFirstFrameWatchJob?.cancel()
+                    dvFirstFrameWatchJob = null
+                }
                 syncRuntimePlaybackState(player)
             }
             override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
                 vodRecoveryJob?.cancel()
                 vodRecoveryJob = null
+                dvFirstFrameWatchJob?.cancel()
+                dvFirstFrameWatchJob = null
                 if (downgradedMediaId.isNotBlank() && mediaItem?.mediaId != downgradedMediaId) {
                     downgradedMediaId = ""
                     selector.parameters = selector.buildUponParameters().clearOverridesOfType(C.TRACK_TYPE_VIDEO).clearVideoSizeConstraints().setMaxVideoBitrate(Int.MAX_VALUE).setExceedVideoConstraintsIfNecessary(true).setPreferredVideoMimeTypes().build()
@@ -965,6 +1068,29 @@ class PlaybackService : MediaSessionService() {
                         player.setMediaItems(rebuiltQueue, index, C.TIME_UNSET)
                         player.prepare()
                         player.play()
+                        return
+                    }
+                }
+                // 双层杜比视界 (Profile 7) 专属解码熔断：优先于 1080P 降级，保留 4K 原画先尝试 P8.1 再回退 4K HDR10 基础层。
+                if (error.errorCode in 4000..4999 && error is androidx.media3.exoplayer.ExoPlaybackException &&
+                    error.rendererFormat?.sampleMimeType?.startsWith("video/") == true &&
+                    currentId.isNotBlank() && itemDomain == "vod"
+                ) {
+                    val dvSnap = DvRuntimeTracker.snapshot()
+                    if (dvSnap.mediaId == currentId && dvSnap.activeRoute == DolbyVisionP7Route.PASSTHROUGH_P7 &&
+                        DoviRpuEngine.isNativeAvailable && dvP7RetriedToP8MediaIds.add(currentId)
+                    ) {
+                        android.util.Log.w("FreedeskDv", "P7 passthrough decode error -> auto convert to P8.1 mediaId=${currentId.take(12)}")
+                        reloadCurrentDvPipeline("设备不兼容原生 P7，已自动转为 P8.1 杜比视界")
+                        return
+                    }
+                    if (dvSnap.mediaId == currentId &&
+                        dvSnap.activeRoute in setOf(DolbyVisionP7Route.PASSTHROUGH_P7, DolbyVisionP7Route.CONVERT_P7_TO_P81) &&
+                        dvP7CircuitBrokenMediaIds.add(currentId)
+                    ) {
+                        android.util.Log.w("FreedeskDv", "DV decode error -> circuit break to 4K HDR10 BL mediaId=${currentId.take(12)}")
+                        DvRuntimeTracker.update { it.copy(circuitBroken = true) }
+                        reloadCurrentDvPipeline("设备杜比解码异常，已自动切至 4K HDR10 基础层播放")
                         return
                     }
                 }
@@ -1512,6 +1638,9 @@ class PlaybackService : MediaSessionService() {
         qualityCandidateIndices.clear()
         if (::equalizer.isInitialized) equalizer.close()
         liveRecovery?.cancel()
+        dvFirstFrameWatchJob?.cancel()
+        dvFirstFrameWatchJob = null
+        DvDynamicL1Bus.queue.clear()
         liveRouting?.close()
         session?.run { player.release(); release() }
         session = null
@@ -1544,6 +1673,7 @@ internal const val PREFETCH_PLAYBACK = "com.freedesk.tv.PREFETCH_PLAYBACK"
 const val MUSIC_EQUALIZER_STATUS = "com.freedesk.tv.MUSIC_EQUALIZER_STATUS"
 const val MUSIC_EQUALIZER_SET = "com.freedesk.tv.MUSIC_EQUALIZER_SET"
 internal const val LIVE_ROUTE_ACTION = "com.freedesk.tv.LIVE_ROUTE_ACTION"
+internal const val RELOAD_DV_PIPELINE = "com.freedesk.tv.RELOAD_DV_PIPELINE"
 
 internal fun livePlaybackItem(media: Media, episode: Episode, line: String, automatic: Boolean = true): MediaItem {
     val item = playbackItem(media, episode, line)

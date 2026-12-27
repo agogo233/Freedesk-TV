@@ -67,6 +67,10 @@ internal class PlaybackPreferences(context: Context) {
         val audioDecoderMode = text("audioDecoderMode", "AUTO")
         /** HDR / 杜比视界色彩策略：AUTO（自动匹配） / FORCE_SDR（HDR/DV→SDR 校正） / PASSTHROUGH（原始直通） */
         val hdrColorMode = text("hdrColorMode", "AUTO")
+        /** 双层杜比视界 (Profile 7) 策略：AUTO / CONVERT_P8 / HDR10_BASE / PASSTHROUGH */
+        val dolbyVisionP7Mode = text("dolbyVisionP7Mode", "AUTO")
+        /** P7→P8.1 实时转译时移除 L5 有效画面裁剪元数据（避免个别片源遮黑字幕或控条） */
+        val dolbyVisionRemoveL5 = boolean("dolbyVisionRemoveL5", false)
         /** 外挂字幕外观预设：OUTLINE（白字描边） / BOX（柔和黑底框） / CINEMA_GOLD（暖黄影院字） */
         val subtitleStylePreset = text("subtitleStylePreset", "BOX", "subtitle")
         /** 局域网 udpxy 组播代理地址（如 http://192.168.1.1:4022） */

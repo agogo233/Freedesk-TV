@@ -11,6 +11,8 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
@@ -20,9 +22,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -143,6 +147,7 @@ internal fun PlayerTopGlassCapsules(
     clockLabel: String,
     safeInset: Int,
     modifier: Modifier = Modifier,
+    onBack: (() -> Unit)? = null,
 ) {
     val static = LocalReduceMotion.current
     val glassBg = remember {
@@ -169,17 +174,32 @@ internal fun PlayerTopGlassCapsules(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween,
             ) {
-                // 左胶囊：片名、集数/线路、4K/LIVE 与音频徽章
+                // 左胶囊：触屏返回按钮 + 片名、集数/线路、4K/LIVE 与音频徽章
                 Row(
                     Modifier
                         .weight(1f, fill = false)
                         .clip(RoundedCornerShape(16.dp))
                         .background(glassBg)
                         .border(1.dp, glassRim, RoundedCornerShape(16.dp))
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = if (onBack != null) 12.dp else 16.dp, vertical = 10.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
+                    if (onBack != null) {
+                        val backInteraction = remember { MutableInteractionSource() }
+                        Box(
+                            Modifier
+                                .size(38.dp)
+                                .clip(RoundedCornerShape(10.dp))
+                                .background(Color(0x28FFF8E8))
+                                .border(1.dp, Color(0x45FFF3D1), RoundedCornerShape(10.dp))
+                                .focusProperties { canFocus = false }
+                                .clickable(interactionSource = backInteraction, indication = null, role = Role.Button, onClick = onBack),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            ActionIcon(ActionGlyph.BACK, Color(0xFFFAF6EE), Modifier.size(20.dp))
+                        }
+                    }
                     Column(Modifier.weight(1f, fill = false)) {
                         Text(
                             title,
@@ -310,8 +330,11 @@ internal fun BoxScope.SkipIntroUndoToast(
     visible: Boolean,
     controlsVisible: Boolean,
     safeInset: Int,
+    onUndo: (() -> Unit)? = null,
 ) {
     val static = LocalReduceMotion.current
+    val isTv = LocalTvDisplay.current.television
+    val undoInteraction = remember { MutableInteractionSource() }
     AnimatedVisibility(
         visible = visible && introMs > 0L,
         modifier = Modifier
@@ -328,6 +351,11 @@ internal fun BoxScope.SkipIntroUndoToast(
                 .clip(RoundedCornerShape(14.dp))
                 .background(Brush.horizontalGradient(listOf(Color(0xCC48361C), Color(0xBE241D16))))
                 .border(1.dp, Color(0x7AF0B84B), RoundedCornerShape(14.dp))
+                .then(
+                    if (onUndo != null) Modifier.focusProperties { canFocus = false }
+                        .clickable(interactionSource = undoInteraction, indication = null, role = Role.Button, onClick = onUndo)
+                    else Modifier,
+                )
                 .padding(horizontal = 16.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -340,7 +368,7 @@ internal fun BoxScope.SkipIntroUndoToast(
                 fontWeight = FontWeight.Medium,
             )
             Box(Modifier.width(1.dp).height(14.dp).background(Color(0x38FFF3D1)))
-            Text("按返回键撤销", color = Color(0xFFD7CBB8), fontSize = 14.sp)
+            Text(if (isTv) "按返回键撤销" else "轻点撤销", color = Color(0xFFD7CBB8), fontSize = 14.sp)
         }
     }
 }

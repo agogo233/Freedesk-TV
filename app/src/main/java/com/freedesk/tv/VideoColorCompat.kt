@@ -93,16 +93,33 @@ internal fun isDolbyVisionHevcFallbackProfile(profile: Int?): Boolean =
     profile != null && profile != 5 && profile >= 0
 
 /**
+ * 判断设备芯片平台是否内置硬件 VPP HDR→SDR 显示管线（如 Amlogic 电视盒子）。
+ * Amlogic 硬件解码器（awesome2）解码 4K 10-bit 视频输出至 SurfaceTexture(OES) 时，
+ * Mali Valhall GPU 会触发 0xC2 TRANSLATION_FAULT 导致任务终止黑屏；保持原生 SurfaceView
+ * 零拷贝直通即可由芯片内置 VPP 硬件正常输出 SDR 画面。
+ */
+internal fun isHardwareHdrToSdrPlatform(hardware: String?, board: String?): Boolean {
+    val h = hardware?.lowercase().orEmpty()
+    val b = board?.lowercase().orEmpty()
+    return "amlogic" in h || "meson" in h || "amlogic" in b || "meson" in b
+}
+
+internal fun isCurrentDeviceHardwareHdrToSdr(): Boolean =
+    isHardwareHdrToSdrPlatform(Build.HARDWARE, Build.BOARD)
+
+/**
  * 决策当前播放视频是否需要启用 OpenGL ES 实时色彩校正：
  * - 电视支持原生 HDR10/HLG/DV 且处于 AUTO 模式：返回 NONE，保持 SurfaceView 零拷贝直通；
- * - 电视不支持 Dolby Vision 且视频为 DV Profile 5（纯 IPT-PQ-C2 无 HDR10 兼容层）：返回 DV_PROFILE5_TO_SDR；
- * - 电视不支持 HDR10/HLG（或用户切「HDR/DV→SDR 校正」）：返回 HDR10_PQ_TO_SDR / HLG_TO_SDR；
+ * - Amlogic 等具备硬件 VPP HDR→SDR 的盒子在 AUTO 模式下，HDR10/HLG/P7/P8 与 4K 视频保持原生 SurfaceView，
+ *   避免 4K 10-bit 硬件缓冲送入 SurfaceTexture 触发 Mali TRANSLATION_FAULT 黑屏；
+ * - 无硬件 VPP 映射的设备遇非 DV/非 HDR 电视（或用户手动切「HDR/DV→SDR 校正」）：启用 GLES 动态 L1 校正；
  * - 用户切「原始直通」：始终返回 NONE。
  */
 internal fun decideVideoColorTransform(
     format: Format?,
     display: DisplayHdrCapabilitiesInfo,
     userMode: HdrColorMode,
+    hasHardwareHdrToSdr: Boolean = isCurrentDeviceHardwareHdrToSdr(),
 ): VideoColorTransform {
     if (format == null) return VideoColorTransform.NONE
     return decideVideoColorTransform(
@@ -112,6 +129,9 @@ internal fun decideVideoColorTransform(
         colorTransfer = format.colorInfo?.colorTransfer ?: Format.NO_VALUE,
         display = display,
         userMode = userMode,
+        hasHardwareHdrToSdr = hasHardwareHdrToSdr,
+        videoWidth = format.width,
+        videoHeight = format.height,
     )
 }
 
@@ -122,10 +142,17 @@ internal fun decideVideoColorTransform(
     colorTransfer: Int,
     display: DisplayHdrCapabilitiesInfo,
     userMode: HdrColorMode,
+    hasHardwareHdrToSdr: Boolean = false,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
 ): VideoColorTransform {
     if (userMode == HdrColorMode.PASSTHROUGH) return VideoColorTransform.NONE
     val dvProfile = parseDolbyVisionProfile(mimeType, codecs)
+    val isUhd = videoWidth >= 3840 || videoHeight >= 2160
     if (dvProfile == 5) {
+        if (hasHardwareHdrToSdr && isUhd && userMode == HdrColorMode.AUTO) {
+            return VideoColorTransform.NONE
+        }
         return if (!display.supportsDolbyVision || userMode == HdrColorMode.FORCE_SDR) {
             VideoColorTransform.DV_PROFILE5_TO_SDR
         } else {
@@ -133,6 +160,9 @@ internal fun decideVideoColorTransform(
         }
     }
     if (colorTransfer == C.COLOR_TRANSFER_ST2084) {
+        if (hasHardwareHdrToSdr && userMode == HdrColorMode.AUTO) {
+            return VideoColorTransform.NONE
+        }
         return if (!display.supportsHdr10 || userMode == HdrColorMode.FORCE_SDR) {
             VideoColorTransform.HDR10_PQ_TO_SDR
         } else {
@@ -140,6 +170,9 @@ internal fun decideVideoColorTransform(
         }
     }
     if (colorTransfer == C.COLOR_TRANSFER_HLG) {
+        if (hasHardwareHdrToSdr && userMode == HdrColorMode.AUTO) {
+            return VideoColorTransform.NONE
+        }
         return if (!display.supportsHlg || userMode == HdrColorMode.FORCE_SDR) {
             VideoColorTransform.HLG_TO_SDR
         } else {
@@ -147,6 +180,9 @@ internal fun decideVideoColorTransform(
         }
     }
     if (dvProfile != null && (!display.supportsDolbyVision && (!display.supportsHdr10 || userMode == HdrColorMode.FORCE_SDR))) {
+        if (hasHardwareHdrToSdr && userMode == HdrColorMode.AUTO) {
+            return VideoColorTransform.NONE
+        }
         return VideoColorTransform.HDR10_PQ_TO_SDR
     }
     if (userMode == HdrColorMode.FORCE_SDR && colorSpace == C.COLOR_SPACE_BT2020) {
@@ -191,10 +227,13 @@ internal class HdrAwareVideoRenderer(
         val dvProfile = parseDolbyVisionProfile(format.sampleMimeType, format.codecs)
         if (dvProfile == null) return original
 
-        val display = queryDisplayHdrSupport(appContext)
-        if (display.supportsDolbyVision) return original
+        val caps = queryDolbyVisionDeviceCaps(appContext)
+        val preferHevcFallback = !caps.displaySupportsDv ||
+            (dvProfile == 7 && !caps.codecSupportsP7) ||
+            (dvProfile == 8 && !caps.codecSupportsP8)
+        if (!preferHevcFallback) return original
 
-        // 电视不支持 Dolby Vision：优先走标准 HEVC 硬解器，保留原 DV 解码器作为末尾兜底，确保不断播。
+        // 电视不支持 DV 或芯片硬解不支持当前 DV Profile：优先走标准 HEVC 硬解器，保留原 DV 解码器作为末尾兜底，确保不断播。
         val hevcFallback = runCatching {
             mediaCodecSelector.getDecoderInfos(MimeTypes.VIDEO_H265, requiresSecureDecoder, false)
         }.getOrDefault(emptyList())
@@ -210,7 +249,7 @@ internal class HdrAwareVideoRenderer(
         }
         Log.i(
             "FreedeskHdr",
-            "display supportsDV=false hdr10=${display.supportsHdr10} hlg=${display.supportsHlg}; " +
+            "dvCaps=${caps.summaryLabel()}; " +
                 "dvProfile=$dvProfile codecs=${format.codecs.orEmpty()} -> prefer HEVC decoder=${hevcFallback.firstOrNull()?.name.orEmpty()}",
         )
         return merged
@@ -369,6 +408,9 @@ internal class HdrColorCorrectingVideoView(context: Context) : GLSurfaceView(con
         private var uModeLoc = -1
         private var uInputSpaceLoc = -1
         private var uInputRangeLoc = -1
+        private var uDynamicExposureLoc = -1
+        private var uBlackLiftLoc = -1
+        private val toneMapController = DynamicToneMapController()
 
         fun updateConfig(
             transform: VideoColorTransform,
@@ -398,6 +440,9 @@ internal class HdrColorCorrectingVideoView(context: Context) : GLSurfaceView(con
             uModeLoc = GLES20.glGetUniformLocation(programId, "uMode")
             uInputSpaceLoc = GLES20.glGetUniformLocation(programId, "uInputSpace")
             uInputRangeLoc = GLES20.glGetUniformLocation(programId, "uInputRange")
+            uDynamicExposureLoc = GLES20.glGetUniformLocation(programId, "uDynamicExposure")
+            uBlackLiftLoc = GLES20.glGetUniformLocation(programId, "uBlackLift")
+            toneMapController.reset()
 
             val textures = IntArray(1)
             GLES20.glGenTextures(1, textures, 0)
@@ -447,6 +492,9 @@ internal class HdrColorCorrectingVideoView(context: Context) : GLSurfaceView(con
             GLES20.glUniform1i(uInputSpaceLoc, if (inputColorSpace == C.COLOR_SPACE_BT2020) 1 else 0)
             // 1 = 明确标记 FULL，0 = LIMITED 或未标定默认（还原 GPU 对未标定 Full-Range DV5 的 Limited 拉伸）
             GLES20.glUniform1i(uInputRangeLoc, if (inputColorRange == C.COLOR_RANGE_FULL) 1 else 0)
+            val (dynExposure, blackLift) = toneMapController.step(DvDynamicL1Bus.queue.latest())
+            if (uDynamicExposureLoc >= 0) GLES20.glUniform1f(uDynamicExposureLoc, dynExposure)
+            if (uBlackLiftLoc >= 0) GLES20.glUniform1f(uBlackLiftLoc, blackLift)
 
             vertexData.position(0)
             GLES20.glEnableVertexAttribArray(aPosLoc)
@@ -546,6 +594,8 @@ internal class HdrColorCorrectingVideoView(context: Context) : GLSurfaceView(con
             uniform int uMode;
             uniform int uInputSpace;
             uniform int uInputRange;
+            uniform float uDynamicExposure;
+            uniform float uBlackLift;
             varying vec2 vTexCoord;
 
             // SMPTE ST.2084 PQ EOTF: 非线性 PQ [0,1] -> 线性光 [0,1]（1.0 对应 10000 nits）
@@ -652,16 +702,16 @@ internal class HdrColorCorrectingVideoView(context: Context) : GLSurfaceView(con
                         -0.897570 * lmsLin.x + 2.123442 * lmsLin.y - 0.225872 * lmsLin.z,
                         -0.083337 * lmsLin.x - 0.091998 * lmsLin.y + 1.175335 * lmsLin.z
                     );
-                    // 将 10000 nits 归一至电影级 SDR 参考白点（~203 nits -> 曝光增益 26.0，高光细腻不过曝）
-                    vec3 rgb709 = bt2020ToBt709(max(rgb2020, vec3(0.0))) * 26.0;
+                    // 将 10000 nits 归一至动态 L1 参考白点（默认 26.0，高光细腻不过曝、暗场自适应保护）
+                    vec3 rgb709 = bt2020ToBt709(max(rgb2020, vec3(0.0))) * uDynamicExposure + vec3(uBlackLift);
                     gl_FragColor = vec4(linearToSrgb(acesToneMap(rgb709)), 1.0);
                     return;
                 }
 
                 if (uMode == 2) {
-                    // Mode 2: HDR10 (ST.2084 PQ + BT.2020) -> BT.709 SDR
+                    // Mode 2: HDR10 / DV7 BL (ST.2084 PQ + BT.2020) -> BT.709 SDR（支持动态 L1 曝光自适应）
                     vec3 rgb2020 = pqEotf(sampled);
-                    vec3 rgb709 = bt2020ToBt709(rgb2020) * 26.0;
+                    vec3 rgb709 = bt2020ToBt709(rgb2020) * uDynamicExposure + vec3(uBlackLift);
                     gl_FragColor = vec4(linearToSrgb(acesToneMap(rgb709)), 1.0);
                     return;
                 }

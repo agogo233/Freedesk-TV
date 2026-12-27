@@ -639,10 +639,10 @@ internal class IsoBlurayDataSource(
     private var feature: IsoMainFeature? = null
     private var mapper: IsoVirtualStreamMapper? = null
 
-    // 当前打开的底层物理区间流状态
+    // 当前打开的底层物理区间流状态（128KB 暂存缓冲减少 4K 高码率 192B->188B 剥离循环读次数）
     private var currentRawPos: Long = 0L
     private var currentExtentRemaining: Long = 0L
-    private val staging = ByteArray(64 * 1024)
+    private val staging = ByteArray(128 * 1024)
     private var stagingPos = 0
     private var stagingLimit = 0
 
@@ -692,7 +692,7 @@ internal class IsoBlurayDataSource(
 
     private fun resolveIsoFeature(originSpec: DataSpec): IsoMainFeature? {
         var totalIsoSize = -1L
-        val reader = IsoRandomAccessReader { offset, length ->
+        val rawReader = IsoRandomAccessReader { offset, length ->
             val ds = newUpstream()
             try {
                 val spec = originSpec.buildUpon()
@@ -716,6 +716,29 @@ internal class IsoBlurayDataSource(
                 if (got == target) buf else buf.copyOf(got)
             } finally {
                 runCatching { ds.close() }
+            }
+        }
+        // 64KB 对齐块读缓存（上限 16 块 = 1 MiB）：将 UDF 目录树遍历产生的数十次 2KB 随机小读合并为少量连续读。
+        val blockSize = 64 * 1024L
+        val blockCache = object : LinkedHashMap<Long, ByteArray>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, ByteArray>?): Boolean = size > 16
+        }
+        val reader = IsoRandomAccessReader { offset, length ->
+            if (length <= 0 || length > 32 * 1024) {
+                rawReader.readAt(offset, length)
+            } else {
+                val blockIdx = offset / blockSize
+                val blockStart = blockIdx * blockSize
+                val inBlock = (offset - blockStart).toInt()
+                if (inBlock + length <= blockSize.toInt()) {
+                    val block = blockCache[blockIdx] ?: rawReader.readAt(blockStart, blockSize.toInt()).also {
+                        if (it.isNotEmpty()) blockCache[blockIdx] = it
+                    }
+                    if (inBlock >= block.size) ByteArray(0)
+                    else block.copyOfRange(inBlock, minOf(block.size, inBlock + length))
+                } else {
+                    rawReader.readAt(offset, length)
+                }
             }
         }
         return IsoBlurayParser.parseMainFeature(reader, totalIsoSize)

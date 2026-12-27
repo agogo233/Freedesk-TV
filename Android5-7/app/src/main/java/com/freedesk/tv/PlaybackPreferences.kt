@@ -56,6 +56,8 @@ internal class PlaybackPreferences(context: Context) {
         val audioOffsetMs = number("audioOffsetMs", 0)
         val audioDecoderMode = text("audioDecoderMode", "AUTO")
         val hdrColorMode = text("hdrColorMode", "AUTO")
+        val dolbyVisionP7Mode = text("dolbyVisionP7Mode", "AUTO")
+        val dolbyVisionRemoveL5 = boolean("dolbyVisionRemoveL5", false)
         val subtitleStylePreset = text("subtitleStylePreset", "BOX", "subtitle")
         val udpxyUrl = text("udpxyUrl", "")
         val searchConcurrency = number("searchConcurrency", 8)

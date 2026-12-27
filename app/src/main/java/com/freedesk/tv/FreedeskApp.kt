@@ -21,6 +21,9 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.focusGroup
 import androidx.compose.foundation.gestures.BringIntoViewSpec
 import androidx.compose.foundation.gestures.LocalBringIntoViewSpec
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -118,6 +121,7 @@ private fun AppNavigationRail(
     navigationFocus: Map<String, FocusRequester>,
     contentFocus: FocusRequester,
     blockFocus: Boolean = false,
+    onToggleExpand: (() -> Unit)? = null,
     onFocus: (Boolean) -> Unit,
     onSelect: (String) -> Unit,
 ) {
@@ -173,15 +177,30 @@ private fun AppNavigationRail(
         verticalArrangement = Arrangement.spacedBy((if (denseTv) 6 else 10).dp),
         horizontalAlignment = if (expanded) Alignment.Start else Alignment.CenterHorizontally,
     ) {
+        val headerInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
+        val headerModifier = if (onToggleExpand != null) {
+            Modifier.fillMaxWidth().clip(TvNavShape)
+                .focusProperties { canFocus = false }
+                .clickable(interactionSource = headerInteraction, indication = null, role = Role.Button, onClick = onToggleExpand)
+        } else Modifier.fillMaxWidth()
         if (expanded) {
-            Column(Modifier.padding(horizontal = 6.dp, vertical = 2.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                TvLabel("Freedesk-TV", color = Amber, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                TvLabel("V${appVersion()}", color = Muted, fontSize = 12.sp, maxLines = 1)
+            Row(
+                headerModifier.padding(horizontal = 6.dp, vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween,
+            ) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    TvLabel("Freedesk-TV", color = Amber, fontSize = 16.sp, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    TvLabel("V${appVersion()}", color = Muted, fontSize = 12.sp, maxLines = 1)
+                }
+                if (onToggleExpand != null) {
+                    TvLabel("‹", color = Muted, fontSize = 18.sp, maxLines = 1)
+                }
             }
         } else {
-            Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
+            Column(headerModifier.padding(vertical = 2.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(1.dp)) {
                 TvLabel("FD", color = Amber, fontSize = 15.sp, maxLines = 1)
-                TvLabel(appVersion().substringAfterLast('.'), color = Muted, fontSize = 11.sp, maxLines = 1)
+                TvLabel(if (onToggleExpand != null) "›" else appVersion().substringAfterLast('.'), color = Muted, fontSize = 11.sp, maxLines = 1)
             }
         }
         @Composable fun navButton(name: String) {
@@ -466,12 +485,15 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
     }
     var addingMusic by remember { mutableStateOf(false) }
     var cloudDriveOpen by rememberSaveable { mutableStateOf(false) }
-    val appPlaybackPrefs = rememberPlaybackPreferences()
     val appPrefRevision by PlaybackPreferences.revision.collectAsState()
-    val dlnaEnabled = remember(appPlaybackPrefs, appPrefRevision) { appPlaybackPrefs[PlaybackPreferences.dlnaReceiverEnabled] }
-    val remoteAutoStart = remember(appPlaybackPrefs, appPrefRevision) { appPlaybackPrefs[PlaybackPreferences.remoteAssistantAutoStart] }
-    val dlnaReceiver = remember { DlnaReceiver(deviceName = "Freedesk-TV (${android.os.Build.MODEL.take(20)})") }
-    val remoteServer = remember { PairingServer() }
+    val dlnaEnabled = remember(playbackPreferences, appPrefRevision) { playbackPreferences[PlaybackPreferences.dlnaReceiverEnabled] }
+    val remoteAutoStart = remember(playbackPreferences, appPrefRevision) { playbackPreferences[PlaybackPreferences.remoteAssistantAutoStart] }
+    // 按需懒加载 DLNA 与局域网远程助手实例：未开启时冷启动 0 构造、0 后台协程。
+    val dlnaReceiver = remember(dlnaEnabled) {
+        if (dlnaEnabled) DlnaReceiver(deviceName = "Freedesk-TV (${android.os.Build.MODEL.take(20)})") else null
+    }
+    var remoteServer by remember { mutableStateOf<PairingServer?>(null) }
+    fun obtainRemoteServer(): PairingServer = remoteServer ?: PairingServer().also { remoteServer = it }
     var remoteRunning by remember { mutableStateOf(false) }
     var remoteAddress by remember { mutableStateOf("") }
     var remotePort by remember { mutableIntStateOf(0) }
@@ -594,7 +616,44 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
     TvDisplayTheme(display, previewTheme = previewTheme) {
         val layout = LocalTvDisplay.current
         val denseTv = layout.denseTv
-        BackHandler(enabled = !fullPlayer && (!navigationFocused || state.page != "首页" || state.detail != null)) {
+        val focusManager = LocalFocusManager.current
+        val currentInputMode = LocalInputModeManager.current.inputMode
+        val touchNavigation = shouldAutoCollapseRailOnSelect(layout.television, currentInputMode == InputMode.Touch)
+        var railTouchExpanded by remember { mutableStateOf(false) }
+        // 折叠浮层侧栏：仅在「大屏 + 用户主动开启大字号」下常驻展开；手机/平板/窄分屏默认收起，避免挤占内容区。
+        val expandRailPersistently = layout.userLargeText && layout.layoutWidth >= 720f
+        // 平板/手机等非电视设备仅在用户主动点开或常驻大字号时展开侧栏，彻底杜绝输入框回车/弹窗关闭导致的焦点漂移误弹。
+        val railExpanded = if (layout.television) {
+            navigationFocused || railTouchExpanded || expandRailPersistently
+        } else {
+            railTouchExpanded || expandRailPersistently
+        }
+        val inputModeManager = LocalInputModeManager.current
+        fun dismissFloatingRail() {
+            railTouchExpanded = false
+            navigationFocused = false
+            if (!layout.television) inputModeManager.requestInputMode(InputMode.Touch)
+            focusManager.clearFocus(force = true)
+        }
+        BackHandler(
+            enabled = !fullPlayer && if (touchNavigation) {
+                state.detail != null || (railExpanded && !expandRailPersistently) || state.page != "首页"
+            } else {
+                !navigationFocused || state.page != "首页" || state.detail != null
+            },
+        ) {
+            if (touchNavigation) {
+                when (touchRootBackAction(state.detail != null, railExpanded && !expandRailPersistently, state.page == "首页")) {
+                    TouchRootBackAction.CLOSE_DETAIL -> closeDetailPreserveFocus()
+                    TouchRootBackAction.COLLAPSE_RAIL -> dismissFloatingRail()
+                    TouchRootBackAction.GO_HOME -> {
+                        dismissFloatingRail()
+                        model.page("首页")
+                    }
+                    TouchRootBackAction.SYSTEM -> Unit
+                }
+                return@BackHandler
+            }
             if (!navigationFocused && state.detail == null && state.page == "首页" && homeList.firstVisibleItemIndex > 0) {
                 scope.launch { homeList.scrollToItem(0); runCatching { firstAction.requestFocus() } }
                 return@BackHandler
@@ -674,18 +733,18 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                 }
             }
         }
-        DisposableEffect(dlnaEnabled, controller) {
-            if (!dlnaEnabled) {
-                scope.launch(Dispatchers.IO) { runCatching { dlnaReceiver.stop() } }
+        DisposableEffect(dlnaEnabled, dlnaReceiver, controller) {
+            val receiver = dlnaReceiver
+            if (!dlnaEnabled || receiver == null) {
                 onDispose {}
             } else {
-                dlnaReceiver.onPlayUri = { uri, title ->
+                receiver.onPlayUri = { uri, title ->
                     mainUiHandler.post {
                         val (media, ep) = buildCloudVodMedia("dlna", "DLNA 投屏", title, uri)
                         play(media, ep, "DLNA 投屏")
                     }
                 }
-                dlnaReceiver.onControl = { action, arg ->
+                receiver.onControl = { action, arg ->
                     mainUiHandler.post {
                         val audioMgr = context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
                         when (action) {
@@ -707,7 +766,7 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                         }
                     }
                 }
-                dlnaReceiver.stateProvider = {
+                receiver.stateProvider = {
                     val audioMgr = context.getSystemService(android.content.Context.AUDIO_SERVICE) as? android.media.AudioManager
                     val maxVol = audioMgr?.getStreamMaxVolume(android.media.AudioManager.STREAM_MUSIC)?.coerceAtLeast(1) ?: 100
                     val curVol = audioMgr?.getStreamVolume(android.media.AudioManager.STREAM_MUSIC) ?: (maxVol / 2)
@@ -727,26 +786,27 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                         muted = curVol == 0,
                     )
                 }
-                scope.launch(Dispatchers.IO) { runCatching { dlnaReceiver.start() } }
+                scope.launch(Dispatchers.IO) { runCatching { receiver.start() } }
                 onDispose {
-                    dlnaReceiver.onPlayUri = null
-                    dlnaReceiver.onControl = null
-                    dlnaReceiver.stateProvider = null
-                    scope.launch(Dispatchers.IO) { runCatching { dlnaReceiver.stop() } }
+                    receiver.onPlayUri = null
+                    receiver.onControl = null
+                    receiver.stateProvider = null
+                    scope.launch(Dispatchers.IO) { runCatching { receiver.stop() } }
                 }
             }
         }
         fun startRemoteAssistant() {
+            val srv = obtainRemoteServer()
             scope.launch(Dispatchers.IO) {
                 try {
-                    val port = remoteServer.start(ttlMs = 0L)
-                    val ip = remoteServer.lanAddress()
+                    val port = srv.start(ttlMs = 0L)
+                    val ip = srv.lanAddress()
                     withContext(Dispatchers.Main) {
                         remotePort = port
                         remoteAddress = ip
-                        remoteRunning = remoteServer.isRunning()
+                        remoteRunning = srv.isRunning()
                         remoteError = ""
-                        remoteRequests = remoteServer.pending.toList()
+                        remoteRequests = srv.pending.toList()
                     }
                 } catch (e: Exception) {
                     withContext(Dispatchers.Main) {
@@ -757,8 +817,9 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
             }
         }
         fun stopRemoteAssistant() {
+            val srv = remoteServer
             scope.launch(Dispatchers.IO) {
-                runCatching { remoteServer.stop() }
+                runCatching { srv?.stop() }
                 withContext(Dispatchers.Main) {
                     remoteRunning = false
                     remotePort = 0
@@ -768,64 +829,72 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
             }
         }
         DisposableEffect(remoteServer, controller) {
-            remoteServer.onPending = {
-                val snap = remoteServer.pending.toList()
-                mainUiHandler.post {
-                    remoteRequests = snap
-                    if (snap.isNotEmpty() && !pairingOpen) {
-                        pairingOpen = true
-                        model.message("收到手机推送的配置，请确认导入")
+            val srv = remoteServer
+            if (srv == null) {
+                onDispose {}
+            } else {
+                srv.onPending = {
+                    val snap = srv.pending.toList()
+                    mainUiHandler.post {
+                        remoteRequests = snap
+                        if (snap.isNotEmpty() && !pairingOpen) {
+                            pairingOpen = true
+                            model.message("收到手机推送的配置，请确认导入")
+                        }
                     }
                 }
-            }
-            remoteServer.onRemotePlay = { url, title ->
-                mainUiHandler.post {
-                    pairingOpen = false
-                    val (media, ep) = buildCloudVodMedia("remote_push", "手机推流", title, url)
-                    play(media, ep, "手机推流")
+                srv.onRemotePlay = { url, title ->
+                    mainUiHandler.post {
+                        pairingOpen = false
+                        val (media, ep) = buildCloudVodMedia("remote_push", "手机推流", title, url)
+                        play(media, ep, "手机推流")
+                    }
                 }
-            }
-            remoteServer.onRemoteSearch = { q ->
-                mainUiHandler.post {
-                    pairingOpen = false
-                    fullPlayer = false
-                    navigationFocused = false
-                    model.searchMediaAcrossSources(q)
+                srv.onRemoteSearch = { q ->
+                    mainUiHandler.post {
+                        pairingOpen = false
+                        fullPlayer = false
+                        navigationFocused = false
+                        model.searchMediaAcrossSources(q)
+                    }
                 }
-            }
-            remoteServer.onRemoteKey = { key ->
-                mainUiHandler.post { dispatchVirtualRemoteKey(key) }
-            }
-            remoteServer.onClientActivity = { ip ->
-                mainUiHandler.post { remoteLastClient = ip }
-            }
-            remoteServer.statusProvider = {
-                val title = controller?.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()
-                val playing = controller?.isPlaying == true
-                title to playing
-            }
-            onDispose {
-                remoteServer.onPending = null
-                remoteServer.onRemotePlay = null
-                remoteServer.onRemoteSearch = null
-                remoteServer.onRemoteKey = null
-                remoteServer.onClientActivity = null
-                remoteServer.statusProvider = null
+                srv.onRemoteKey = { key ->
+                    mainUiHandler.post { dispatchVirtualRemoteKey(key) }
+                }
+                srv.onClientActivity = { ip ->
+                    mainUiHandler.post { remoteLastClient = ip }
+                }
+                srv.statusProvider = {
+                    val title = controller?.currentMediaItem?.mediaMetadata?.title?.toString().orEmpty()
+                    val playing = controller?.isPlaying == true
+                    title to playing
+                }
+                onDispose {
+                    srv.onPending = null
+                    srv.onRemotePlay = null
+                    srv.onRemoteSearch = null
+                    srv.onRemoteKey = null
+                    srv.onClientActivity = null
+                    srv.statusProvider = null
+                }
             }
         }
         DisposableEffect(remoteServer) {
+            val srv = remoteServer
             onDispose {
-                runCatching { remoteServer.stop() }
+                runCatching { srv?.stop() }
             }
         }
         LaunchedEffect(remoteAutoStart, pairingOpen) {
-            if ((remoteAutoStart || pairingOpen) && !remoteServer.isRunning()) {
+            if (!remoteAutoStart && !pairingOpen) return@LaunchedEffect
+            val srv = obtainRemoteServer()
+            if (!srv.isRunning()) {
                 startRemoteAssistant()
-            } else if (pairingOpen && remoteServer.isRunning()) {
+            } else if (pairingOpen) {
                 remoteRunning = true
-                remotePort = remoteServer.localPort
-                if (remoteAddress.isBlank()) remoteAddress = withContext(Dispatchers.IO) { remoteServer.lanAddress() }
-                remoteRequests = remoteServer.pending.toList()
+                remotePort = srv.localPort
+                if (remoteAddress.isBlank()) remoteAddress = withContext(Dispatchers.IO) { srv.lanAddress() }
+                remoteRequests = srv.pending.toList()
             }
         }
         fun cueMusic(songs: List<Media>, index: Int) {
@@ -860,7 +929,9 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                         require(json.length <= 128 * 1024) { "本次队列数据过大，请改选较小目录" }
                         val future = controller.sendCustomCommand(androidx.media3.session.SessionCommand(ENQUEUE_MUSIC, android.os.Bundle.EMPTY), android.os.Bundle().apply { putString("songs", json) })
                         val result = withContext(Dispatchers.IO) { future.get(15, java.util.concurrent.TimeUnit.SECONDS) }
-                        model.message(if (result.resultCode == androidx.media3.session.SessionResult.RESULT_SUCCESS) "已加入 ${songs.size} 首，当前播放保持不变" else result.extras.getString("message") ?: "加入队列失败")
+                        if (result.resultCode != androidx.media3.session.SessionResult.RESULT_SUCCESS) {
+                            model.message(result.extras.getString("message") ?: "加入队列失败")
+                        }
                     } catch (e: Exception) { model.message(e.message?.take(150) ?: "加入队列失败") }
                     finally { addingMusic = false }
                 }
@@ -870,9 +941,6 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
         CompositionLocalProvider(LocalBringIntoViewSpec provides TvPivotBringIntoViewSpec) {
         TvThemeBackdrop(Modifier.fillMaxSize(), lowPower = lowPower, showImage = !fullPlayer) {
             if (!fullPlayer) {
-            // 折叠浮层侧栏：仅在「大屏 + 用户主动开启大字号」下常驻展开；手机/窄分屏默认收起，避免挤占内容区。
-            val expandRailPersistently = layout.userLargeText && layout.layoutWidth >= 720f
-            val railExpanded = navigationFocused || expandRailPersistently
             val contentStartInset = if (expandRailPersistently) (196f * layout.layoutTextScale / 100).coerceAtMost(236f).dp + 16.dp else 82.dp
             val currentPage = state.page
             val detailOpen = state.detail != null
@@ -883,7 +951,21 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
             Box(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).tvControlPadding(layout)) {
                 // Page-local state must not recreate the shared navigation rail; 详情页采用覆层挂载保活底层网格与海报，退出详情零重建瞬返。
                 // 注意：严禁在 focusGroup 容器上设置 canFocus = true，否则外壳容器本身会截获焦点导致内容区无法操作。
-                Box(Modifier.fillMaxSize().padding(start = contentStartInset)) {
+                Box(
+                    Modifier.fillMaxSize().padding(start = contentStartInset)
+                        .pointerInput(railExpanded, expandRailPersistently) {
+                            if (railExpanded && !expandRailPersistently) {
+                                awaitPointerEventScope {
+                                    while (true) {
+                                        val event = awaitPointerEvent(PointerEventPass.Initial)
+                                        if (event.changes.any { it.pressed }) {
+                                            dismissFloatingRail()
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                ) {
                 contentState.SaveableStateProvider(state.page + ":" + state.activeRepository + ":" + state.enabledRepositoryOrigins.sorted().joinToString("|")) {
                 val baseFocusModifier = if (detailOpen) {
                     Modifier.graphicsLayer { alpha = 0f }.focusProperties {
@@ -1192,7 +1274,8 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                                 }
                             }
                             val appendFailed = state.catalogAppendError.isNotBlank()
-                            MediaGrid(visible, Modifier.weight(1f), true, state.catalogAnchor, state.catalogAnchorIndex,
+                            val stableVisible = remember(visible) { StableList(visible) }
+                            MediaGrid(stableVisible, Modifier.weight(1f), true, state.catalogAnchor, state.catalogAnchorIndex,
                                 routeKey = state.catalogRoute, restoreTrigger = detailCloseSeq, onRestoreFinished = { restoringFromDetail = false },
                                 leftRailFocus = navigationFocus.getValue("影视"),
                                 onColumns = model::catalogColumns, onFocused = model::catalogFocused,
@@ -1486,8 +1569,9 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                                     }
                                 }
                             } else {
+                                val stableSearchItems = remember(state.items) { StableList(state.items) }
                                 MediaGrid(
-                                    state.items,
+                                    stableSearchItems,
                                     Modifier.weight(1f),
                                     true,
                                     state.catalogAnchor,
@@ -1736,33 +1820,11 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                     }
                 }
                 }
-                var toastText by remember { mutableStateOf("") }
-                LaunchedEffect(state.message, detailOpen) {
-                    if (!detailOpen && state.message.isNotBlank()) {
-                        toastText = state.message
-                        kotlinx.coroutines.delay(2_800L)
-                        toastText = ""
-                    } else {
-                        toastText = ""
-                    }
-                }
-                if (!detailOpen && !state.busy && preflightRunning == null && toastText.isNotBlank()) {
-                    Row(
-                        Modifier
-                            .align(Alignment.TopEnd)
-                            .padding(top = 4.dp, end = 4.dp)
-                            .widthIn(max = 680.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xE6241C14))
-                            .border(1.dp, Color(0x66E5B358), RoundedCornerShape(12.dp))
-                            .padding(horizontal = 14.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    ) {
-                        ActionIcon(ActionGlyph.INFO, Amber, Modifier.size(16.dp))
-                        TvLabel(toastText, color = Amber, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    }
-                }
+                FloatingToastOverlay(
+                    message = state.message,
+                    suppressed = detailOpen || state.busy || preflightRunning != null,
+                    modifier = Modifier.align(Alignment.TopEnd),
+                )
                 }
                 }
                 if (detailOpen) {
@@ -1780,18 +1842,27 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                 Box(
                     Modifier.fillMaxSize().zIndex(8f)
                         .background(LocalTvPalette.current.railExpandedScrimColor)
+                        .pointerInput(Unit) {
+                            detectTapGestures { dismissFloatingRail() }
+                        },
                 )
             }
             Box(Modifier.wrapContentWidth().fillMaxHeight().windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout)).tvControlPadding(layout).zIndex(10f)) {
                 AppNavigationRail(currentPage, denseTv, railExpanded, layout.layoutTextScale, navigationFocus, activeContentFocus,
                     blockFocus = restoringFromDetail,
+                    onToggleExpand = if (!expandRailPersistently && touchNavigation) ({
+                        if (railExpanded) dismissFloatingRail() else railTouchExpanded = true
+                    }) else null,
                     onFocus = { navigationFocused = it }) { name ->
                     if (name == "YouTube") {
+                        if (touchNavigation) dismissFloatingRail()
                         controller?.pause()
                         context.startActivity(android.content.Intent(context, com.freedesk.tv.youtube.YouTubeClientActivity::class.java))
                     } else if (currentPage == name && !detailOpen) {
-                        runCatching { activeContentFocus.requestFocus() }
+                        if (touchNavigation) dismissFloatingRail()
+                        else runCatching { activeContentFocus.requestFocus() }
                     } else {
+                        if (touchNavigation) dismissFloatingRail()
                         model.page(name)
                     }
                 }
@@ -1829,20 +1900,19 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
         )
         if (pairingOpen) PairingDialog(
             model = model,
-            server = remoteServer,
+            server = obtainRemoteServer(),
             running = remoteRunning,
             address = remoteAddress,
             port = remotePort,
             failure = remoteError,
             lastClient = remoteLastClient,
             requests = remoteRequests,
-            onRefreshRequests = { remoteRequests = remoteServer.pending.toList() },
+            onRefreshRequests = { remoteRequests = remoteServer?.pending?.toList().orEmpty() },
             requestLan = requestLan,
             onKeepBackground = { pairingOpen = false },
             onStopService = {
                 stopRemoteAssistant()
                 pairingOpen = false
-                model.message("已停止手机远程助手服务")
             },
         )
         state.panConfigPrompt?.let { req ->
@@ -2047,17 +2117,21 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                             withFrameNanos { }
                         }
                     }
-                    if (index < 0 || !runCatching { homeRestoreFocus.requestFocus() }.getOrDefault(false)) {
-                        homeList.scrollToItem(0)
-                        withFrameNanos { }
-                        runCatching { firstAction.requestFocus() }
+                    if (!touchNavigation) {
+                        if (index < 0 || !runCatching { homeRestoreFocus.requestFocus() }.getOrDefault(false)) {
+                            homeList.scrollToItem(0)
+                            withFrameNanos { }
+                            runCatching { firstAction.requestFocus() }
+                        }
                     }
                     homeRestorePending = false
                 }
-                else if (returnToNowPlaying && state.page == "音乐" && state.detail == null) nowPlayingFocus.requestFocus()
+                else if (returnToNowPlaying && state.page == "音乐" && state.detail == null) {
+                    if (!touchNavigation) nowPlayingFocus.requestFocus()
+                }
                 else if (state.detail == null && state.page != "YouTube" && state.page != "我的" && !(state.page == "直播" && state.selectedSource.isNotBlank()) &&
                     !(state.page in listOf("影视", "搜索") && state.catalogAnchorIndex >= 0 && state.items.isNotEmpty())) {
-                    runCatching { firstAction.requestFocus() }
+                    if (!touchNavigation) runCatching { firstAction.requestFocus() }
                     restoringFromDetail = false
                 }
                 returnToNowPlaying = false
@@ -2396,7 +2470,38 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
     }
 }
 
-@Composable private fun MediaGrid(media: List<Media>, modifier: Modifier, showImages: Boolean, restoreAnchor: String = "", restoreIndex: Int = -1, routeKey: String = "", restoreTrigger: Int = 0, onRestoreFinished: () -> Unit = {}, leftRailFocus: FocusRequester? = null, onColumns: (Int) -> Unit = {}, onNearEnd: () -> Unit = {}, onFocused: (String, Int) -> Unit = { _, _ -> }, open: (Media, Int) -> Unit) {
+/** 独立轻提示浮层叶子：隔离自动消失定时器引起的父级 FreedeskApp 重组。 */
+@Composable
+private fun FloatingToastOverlay(message: String, suppressed: Boolean, modifier: Modifier = Modifier) {
+    var toastText by remember { mutableStateOf("") }
+    LaunchedEffect(message, suppressed) {
+        if (!suppressed && shouldShowFloatingToast(message)) {
+            toastText = message
+            kotlinx.coroutines.delay(FLOATING_TOAST_DURATION_MS)
+            toastText = ""
+        } else {
+            toastText = ""
+        }
+    }
+    if (!suppressed && toastText.isNotBlank()) {
+        Row(
+            modifier
+                .padding(top = 4.dp, end = 4.dp)
+                .widthIn(max = 680.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0xE6241C14))
+                .border(1.dp, Color(0x66E5B358), RoundedCornerShape(12.dp))
+                .padding(horizontal = 14.dp, vertical = 8.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            ActionIcon(ActionGlyph.INFO, Amber, Modifier.size(16.dp))
+            TvLabel(toastText, color = Amber, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+@Composable private fun MediaGrid(media: StableList<Media>, modifier: Modifier, showImages: Boolean, restoreAnchor: String = "", restoreIndex: Int = -1, routeKey: String = "", restoreTrigger: Int = 0, onRestoreFinished: () -> Unit = {}, leftRailFocus: FocusRequester? = null, onColumns: (Int) -> Unit = {}, onNearEnd: () -> Unit = {}, onFocused: (String, Int) -> Unit = { _, _ -> }, open: (Media, Int) -> Unit) {
     key(routeKey) {
         val grid = rememberLazyGridState()
         val restoreFocus = remember { FocusRequester() }
@@ -2597,9 +2702,11 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
         }
         return
     }
-    Row(modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+    BoxWithConstraints(modifier.fillMaxSize()) {
+    val leftPaneWidth = if (maxWidth < 640.dp) 136.dp else 192.dp
+    Row(Modifier.fillMaxSize(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         // 左侧：黑金拟态玻璃子源聚合栏（首项置顶「● 全部聚合」，上下移动即时预览，按 OK 选定后焦点依然保持在左栏子源）
-        TvSurfaceCard(focused = false, modifier = Modifier.width(192.dp).fillMaxHeight(), cornerRadius = 14.dp) {
+        TvSurfaceCard(focused = false, modifier = Modifier.width(leftPaneWidth).fillMaxHeight(), cornerRadius = 14.dp) {
             LazyColumn(
                 state = sourceListState,
                 modifier = Modifier.fillMaxSize().focusGroup(),
@@ -2696,6 +2803,7 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
                 }
             }
         }
+    }
     }
 }
 @Composable internal fun MediaCard(media: Media, showImages: Boolean, modifier: Modifier = Modifier,

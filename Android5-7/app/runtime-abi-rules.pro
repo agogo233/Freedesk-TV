@@ -36,6 +36,9 @@
 # NextLib Media3 FFmpeg/libdav1d extension uses JNI bindings; preserve classes and native hooks under R8.
 -keep class io.github.anilbeesetti.nextlib.media3ext.** { *; }
 
+# MIT libdovi_rpu JNI bridge for real-time Dolby Vision Profile 7 -> 8.1 conversion and L1 extraction.
+-keep class com.freedesk.tv.DoviRpuNative { *; }
+
 # The two QuickJS artifacts provide their own consumer rules; retain those.
 # WebView invokes annotated members from script, outside the Java call graph.
 -keepclassmembers class * {

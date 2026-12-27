@@ -3,6 +3,7 @@ package com.freedesk.tv
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -13,6 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -31,13 +34,18 @@ import androidx.tv.material3.Text
     var page by remember { mutableIntStateOf(episodePageAtIndex(lineEpisodes.size, false, currentIndex)) }
     var message by remember { mutableStateOf("") }
     fun back() { if (mode == "线路" && episodes) { episodes = false; message = "" } else dismiss() }
-    TvDialog({ back() }, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    TvDialog({ back() }, properties = DialogProperties(usePlatformDefaultWidth = false), constrainToViewport = false) {
         PlayerCinemaOverlay {
         BackHandler { back() }
         val window = remember(lineEpisodes, descending, page) { episodeWindow(lineEpisodes, descending, page) }
         val target = window.entries.firstOrNull { it == current } ?: window.entries.firstOrNull()
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-          TvGlassDrawerSurface(Modifier.fillMaxHeight().fillMaxWidth(0.48f).widthIn(min = 380.dp, max = 580.dp)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f))
+                .pointerInput(mode, episodes) { detectTapGestures { back() } },
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+          val drawerMod = if (maxWidth < 760.dp) Modifier.fillMaxWidth(0.84f) else Modifier.fillMaxWidth(0.48f).widthIn(min = 380.dp, max = 580.dp)
+          TvGlassDrawerSurface(Modifier.fillMaxHeight().then(drawerMod).pointerInput(Unit) { detectTapGestures { } }) {
           BoxWithConstraints(Modifier.fillMaxSize().padding(22.dp)) {
             val columns = (maxWidth / (112.dp * LocalDensity.current.fontScale)).toInt().coerceIn(1, 4)
             key(episodes, page, descending, lineIndex, columns) {

@@ -8,7 +8,12 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
+import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.*
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.core.content.ContextCompat
 import androidx.media3.session.MediaController
 import androidx.media3.session.SessionToken
@@ -21,7 +26,9 @@ import com.google.common.util.concurrent.ListenableFuture
 class MainActivity : ComponentActivity() {
     private val model: AppModel by viewModels()
     private var controller by mutableStateOf<MediaController?>(null)
-    private lateinit var connection: ListenableFuture<MediaController>
+    private var connection: ListenableFuture<MediaController>? = null
+    private var playbackSessionError by mutableStateOf("")
+    private var resumedOnce = false
     private var lyricsTarget: String? = null
     private var artworkTarget: String? = null
     private var subtitleTarget: String? = null
@@ -43,8 +50,7 @@ class MainActivity : ComponentActivity() {
         if (uri != null && document != null) lifecycleScope.launch {
             runCatching { withContext(Dispatchers.IO) {
                 Diagnostics.write(this@MainActivity, uri, document)
-            } }.onSuccess { model.message("诊断已导出，内容与预览一致") }
-                .onFailure { model.message("诊断导出失败，请更换保存位置后重试") }
+            } }.onFailure { model.message("诊断导出失败，请更换保存位置后重试") }
         }
     }
     private fun exportDiagnostics(document: String) {
@@ -55,7 +61,7 @@ class MainActivity : ComponentActivity() {
     private val folderPicker = registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
         if (uri != null) lifecycleScope.launch {
             runCatching { withContext(Dispatchers.IO) { LocalFolders(this@MainActivity).save(uri) } }
-                .onSuccess { folderRevision++; model.message("已保存目录读取授权") }
+                .onSuccess { folderRevision++ }
                 .onFailure { model.message("目录授权失败，请重新选择") }
         }
     }
@@ -66,7 +72,7 @@ class MainActivity : ComponentActivity() {
             runCatching { withContext(Dispatchers.IO) {
                 val locations = MusicLocations(this@MainActivity)
                 if (rebind == null) locations.addSaf(locations.safName(uri), uri) else locations.rebindSaf(rebind, uri)
-            } }.onSuccess { safRevision++; model.message(if (rebind == null) "已添加本地目录位置，可在位置管理中重命名或索引" else "已重绑本地目录，原曲目按相同相对路径映射") }
+            } }.onSuccess { safRevision++ }
                 .onFailure { model.message("目录授权失败：${it.message?.take(80) ?: "请重新选择"}") }
         }
     }
@@ -96,7 +102,7 @@ class MainActivity : ComponentActivity() {
                     contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                     MusicAssets(this@MainActivity).bindLyrics(media, uri, record.getString("_assetStamp"))
                 }
-            }.onSuccess { lyricsRevision++; model.message("已绑定所选曲目的歌词") }
+            }.onSuccess { lyricsRevision++ }
                 .onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     model.message(if (it.message.orEmpty().contains("已改变")) "音乐身份已改变，请刷新曲库后重新绑定歌词" else "歌词导入失败，请检查文件与读取授权后重试")
@@ -110,7 +116,7 @@ class MainActivity : ComponentActivity() {
                 contentResolver.takePersistableUriPermission(uri, android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION)
                 val record = org.json.JSONObject(target)
                 MusicAssets(this@MainActivity).bindCover(Media.from(record), uri, record.getString("_assetStamp"))
-            } }.onSuccess { artworkRevision++; model.message("已绑定所选曲目的封面") }
+            } }.onSuccess { artworkRevision++ }
                 .onFailure {
                     if (it is kotlinx.coroutines.CancellationException) throw it
                     model.message(if (it.message.orEmpty().contains("已改变")) "音乐身份已改变，请刷新曲库后重新绑定封面" else "封面导入失败，请检查读取授权并选择不超过 5 MiB 的有效图片")
@@ -236,7 +242,7 @@ class MainActivity : ComponentActivity() {
                     check(getSharedPreferences("subtitle", MODE_PRIVATE).edit()
                         .putString(target, org.json.JSONObject().put("uri", uri.toString()).put("name", file.name).toString()).commit()) { "字幕绑定未保存" }
                 }
-            }.onSuccess { subtitleRevision++; model.message("已挂载外挂字幕，可在字幕面板调整时间偏移") }
+            }.onSuccess { subtitleRevision++ }
                 .onFailure { model.message("字幕加载失败：${it.message?.take(80) ?: "请检查文件格式"}") }
         }
     }
@@ -255,19 +261,12 @@ class MainActivity : ComponentActivity() {
             .recoverCatching { startActivity(android.content.Intent(android.provider.Settings.ACTION_APPLICATION_DETAILS_SETTINGS, android.net.Uri.parse("package:$packageName"))) }
             .onFailure { model.message("当前设备无法打开通知设置，请在系统设置中允许 Freedesk-TV 通知") }
     }
-    override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        migrationDraft = savedInstanceState?.getString("migrationDraft")?.takeIf(MigrationExportDraft::valid)
-        openReminderIntent(intent)
-        lyricsTarget = savedInstanceState?.getString("lyricsTarget")
-        artworkTarget = savedInstanceState?.getString("artworkTarget")
-        subtitleTarget = savedInstanceState?.getString("subtitleTarget")
-        diagnosticDocument = savedInstanceState?.getString("diagnosticDocument")
+    private fun ensurePlaybackController() {
+        if (isDestroyed || isFinishing || connection != null) return
         val appContext = applicationContext
         val playbackModel = model
-        var playbackSessionError by mutableStateOf("")
         // Media3 can keep the controller until pending session commands finish.
-        connection = MediaController.Builder(appContext, SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java)))
+        val future = MediaController.Builder(appContext, SessionToken(appContext, ComponentName(appContext, PlaybackService::class.java)))
             .setListener(object : MediaController.Listener {
                 override fun onError(controller: MediaController, sessionError: androidx.media3.session.SessionError) {
                     val text = sessionError.message.takeIf { it.isNotBlank() } ?: "来源解析失败，请返回检查来源或更换线路"
@@ -275,30 +274,56 @@ class MainActivity : ComponentActivity() {
                     playbackModel.message(text)
                 }
             }).buildAsync()
-        connection.addListener({
-            if (!isDestroyed) runCatching { connection.get() }.onSuccess { controller = it }
+        connection = future
+        future.addListener({
+            if (!isDestroyed) runCatching { future.get() }.onSuccess { controller = it }
                 .onFailure { playbackModel.message("播放服务连接失败") }
         }, ContextCompat.getMainExecutor(appContext))
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        migrationDraft = savedInstanceState?.getString("migrationDraft")?.takeIf(MigrationExportDraft::valid)
+        if (intent?.hasExtra("reminderId") == true) openReminderIntent(intent)
+        lyricsTarget = savedInstanceState?.getString("lyricsTarget")
+        artworkTarget = savedInstanceState?.getString("artworkTarget")
+        subtitleTarget = savedInstanceState?.getString("subtitleTarget")
+        diagnosticDocument = savedInstanceState?.getString("diagnosticDocument")
+        // 极速冷启动首帧：首帧上屏仅渲染与 AppTheme 无缝衔接的轻量底面，
+        // 紧接下一 VSync（16ms）挂载完整首页，160ms 后再延迟拉起 PlaybackService（ExoPlayer/FFmpeg），
+        // 彻底将播放服务与重对象构造移出冷启动关键路径。
+        window.decorView.post {
+            window.decorView.postDelayed(::ensurePlaybackController, 160L)
+        }
         setContent {
-            val state by model.state.collectAsState()
-            FreedeskApp(state, model, controller,
-                requestNotifications = ::requestNotifications,
-                pickMusicFolder = ::chooseMusicFolder, folderRevision = folderRevision,
-                safRevision = safRevision, pickSafTree = ::chooseSafTree,
-                lyricsRevision = lyricsRevision,
-                exportDiagnostics = ::exportDiagnostics,
-                // Providers disagree on .lrc MIME types; validate the bounded content after selection.
-                pickLyrics = { song -> assetTarget(song)?.let { lyricsTarget = it; runCatching { lyricsPicker.launch(arrayOf("*/*")) }.onFailure { lyricsTarget = null; model.message("当前设备未安装系统文件选择器") } } },
-                pickArtwork = { song -> assetTarget(song)?.let { artworkTarget = it; runCatching { artworkPicker.launch(arrayOf("image/*")) }.onFailure { artworkTarget = null; model.message("当前设备未安装系统文件选择器") } } }, artworkRevision = artworkRevision,
-                pickConfig = { chooseConfig() },
-                pickLocalConfig = { chooseConfig(preferSystem = false) },
-                pickMedia = { runCatching { mediaPicker.launch(arrayOf("audio/*", "video/*")) }.onFailure { model.message("当前设备未安装系统文件选择器，可通过音乐目录或来源添加媒体") } },
-                pickSubtitle = { key -> subtitleTarget = key; runCatching { subtitlePicker.launch(arrayOf("text/plain", "application/x-subrip", "text/x-ssa", "application/octet-stream", "*/*")) }.onFailure { subtitleTarget = null; model.message("设备没有可用的系统文件选择器") } },
-                subtitleRevision = subtitleRevision,
-                exportMigration = ::exportMigration, importMigrationFile = { importMigrationFile() },
-                requestLan = { if (Build.VERSION.SDK_INT >= 37) networkPermission.launch("android.permission.ACCESS_LOCAL_NETWORK") else model.message("当前系统不需要单独的局域网权限") },
-                playbackSessionError = playbackSessionError,
-                clearPlaybackSessionError = { playbackSessionError = "" })
+            var firstFrameDrawn by remember { mutableStateOf(false) }
+            LaunchedEffect(Unit) {
+                withFrameNanos { }
+                firstFrameDrawn = true
+            }
+            if (!firstFrameDrawn) {
+                Box(Modifier.fillMaxSize().background(Color(0xFF15120E)))
+            } else {
+                val state by model.state.collectAsState()
+                FreedeskApp(state, model, controller,
+                    requestNotifications = ::requestNotifications,
+                    pickMusicFolder = ::chooseMusicFolder, folderRevision = folderRevision,
+                    safRevision = safRevision, pickSafTree = ::chooseSafTree,
+                    lyricsRevision = lyricsRevision,
+                    exportDiagnostics = ::exportDiagnostics,
+                    // Providers disagree on .lrc MIME types; validate the bounded content after selection.
+                    pickLyrics = { song -> assetTarget(song)?.let { lyricsTarget = it; runCatching { lyricsPicker.launch(arrayOf("*/*")) }.onFailure { lyricsTarget = null; model.message("当前设备未安装系统文件选择器") } } },
+                    pickArtwork = { song -> assetTarget(song)?.let { artworkTarget = it; runCatching { artworkPicker.launch(arrayOf("image/*")) }.onFailure { artworkTarget = null; model.message("当前设备未安装系统文件选择器") } } }, artworkRevision = artworkRevision,
+                    pickConfig = { chooseConfig() },
+                    pickLocalConfig = { chooseConfig(preferSystem = false) },
+                    pickMedia = { runCatching { mediaPicker.launch(arrayOf("audio/*", "video/*")) }.onFailure { model.message("当前设备未安装系统文件选择器，可通过音乐目录或来源添加媒体") } },
+                    pickSubtitle = { key -> subtitleTarget = key; runCatching { subtitlePicker.launch(arrayOf("text/plain", "application/x-subrip", "text/x-ssa", "application/octet-stream", "*/*")) }.onFailure { subtitleTarget = null; model.message("设备没有可用的系统文件选择器") } },
+                    subtitleRevision = subtitleRevision,
+                    exportMigration = ::exportMigration, importMigrationFile = { importMigrationFile() },
+                    requestLan = { if (Build.VERSION.SDK_INT >= 37) networkPermission.launch("android.permission.ACCESS_LOCAL_NETWORK") else model.message("当前系统不需要单独的局域网权限") },
+                    playbackSessionError = playbackSessionError,
+                    clearPlaybackSessionError = { playbackSessionError = "" })
+            }
         }
     }
     override fun onNewIntent(intent: android.content.Intent) {
@@ -315,8 +340,12 @@ class MainActivity : ComponentActivity() {
     }
     override fun onResume() {
         super.onResume()
-        // The shared library version advances when playback records new history.
-        model.refreshPersonal()
+        // 冷启动首帧已由 AppModel 异步加载个人数据，仅从后台切回前台时刷新，避免首帧重复 SQLite 查询。
+        if (resumedOnce) {
+            model.refreshPersonal()
+        } else {
+            resumedOnce = true
+        }
     }
     override fun onStop() {
         if (!isChangingConfigurations) {
@@ -331,7 +360,8 @@ class MainActivity : ComponentActivity() {
     override fun onDestroy() {
         if (isFinishing) MigrationExportDraft(this).clear(migrationDraft)
         localConfigBrowser?.close()
-        MediaController.releaseFuture(connection)
+        connection?.let { MediaController.releaseFuture(it) }
+        connection = null
         controller = null
         super.onDestroy()
     }

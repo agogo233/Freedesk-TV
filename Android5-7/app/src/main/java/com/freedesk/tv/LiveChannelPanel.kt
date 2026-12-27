@@ -3,6 +3,7 @@ package com.freedesk.tv
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -13,6 +14,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -42,11 +45,16 @@ internal fun playableLiveChannels(channels: List<Media>, sourceId: String): List
         else filtered.indexOfFirst { it.id == current?.mediaId && it.sourceId == current.sourceId }.coerceAtLeast(0)
     }
     fun back() { if (groupsOpen) { groupsOpen = false; restoreFilter = true } else close() }
-    TvDialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    TvDialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false), constrainToViewport = false) {
         PlayerCinemaOverlay {
         BackHandler { back() }
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-            TvGlassDrawerSurface(Modifier.fillMaxHeight().fillMaxWidth(0.46f).widthIn(min = 380.dp, max = 520.dp)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f))
+                .pointerInput(::back) { detectTapGestures { back() } },
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            val drawerMod = if (maxWidth < 760.dp) Modifier.fillMaxWidth(0.82f) else Modifier.fillMaxWidth(0.46f).widthIn(min = 380.dp, max = 520.dp)
+            TvGlassDrawerSurface(Modifier.fillMaxHeight().then(drawerMod).pointerInput(Unit) { detectTapGestures { } }) {
             Column(Modifier.fillMaxSize().padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(if (groupsOpen) "频道分组" else "频道 · ${filtered.size}", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink)

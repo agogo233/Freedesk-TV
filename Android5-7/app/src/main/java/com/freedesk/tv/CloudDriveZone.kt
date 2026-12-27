@@ -510,9 +510,6 @@ private fun AlistVodBrowser(
                                     val cfg = AlistConfig(baseUrl, username, password, staticToken)
                                     val url = AlistClient.resolveFileUrl(cfg, entry, activeToken)
                                     val (media, ep) = buildCloudVodMedia("alist", "AList 直连", entry.name, url, matchedSub.orEmpty())
-                                    if (!matchedSub.isNullOrBlank()) {
-                                        onMessage("检测到同目录字幕：$matchedSub（可在播放器字幕中挂载）")
-                                    }
                                     onDismiss()
                                     onPlay(media, ep, "AList 直连")
                                 } catch (c: CancellationException) {

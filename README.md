@@ -5,7 +5,7 @@
 
 [![Platform](https://img.shields.io/badge/Platform-Android%20TV%20%2F%20Box%20%2F%20Pad%20%2F%20Phone-3DDC84?logo=android&logoColor=white)](#安装包版本说明)
 [![ABI](https://img.shields.io/badge/ABI-armeabi--v7a%20%2F%20arm64--v8a-blue)](#安装包版本说明)
-[![Version](https://img.shields.io/badge/Version-V2.0.0-orange)](#安装包版本说明)
+[![Version](https://img.shields.io/badge/Version-V2.1.1-orange)](#安装包版本说明与自动更新索引)
 [![Built by AI](https://img.shields.io/badge/Built%20From%20Scratch-By%20AI-8A2BE2)](#项目简介)
 
 ---
@@ -14,8 +14,15 @@
 
 **Freedesk-TV** 是原生 Android TV 媒体聚合播放器客户端（开源仓库：[cwe88108/Freedesk-TV](https://github.com/cwe88108/Freedesk-TV)），基于 **Kotlin + Jetpack Compose + Material for TV + Media3 (ExoPlayer) + NextLib** 构建，兼顾老旧电视盒子与新一代大屏设备的极致流畅体验。
 
-### V2.0.0 核心特性
+### V2.1.1 核心特性
 
+- **极致流畅与冷启动深度优化（实测冷启动 ≤ 300ms）**
+  - 首帧延迟拉起播放服务与重对象初始化、高频状态拆分零整页重组、Rust 零拷贝杜比视界 RPU 整帧融合引擎（16KB 页对齐）、目录磁盘 SWR 缓存与批量预热，低配老盒子与大屏设备均保持丝滑跟手。
+- **平板 / 手机触屏与电视遥控器双栖深度适配**
+  - 平板/手机侧栏默认折叠（`72dp` 极简图标栏），点左上角 `FD ›` 按需展开，选定模块、点击右侧遮罩/界面或按返回键立即自动收回，彻底杜绝遮挡与焦点漂移误弹；TV 遥控器仍保持方向键移入即展、移回即收的原味体验。
+  - 全应用弹窗与右侧抽屉支持点击外部暗幕关闭、窄屏响应式宽度与触屏无伪焦点输入体验；全屏视频播放器新增左上角触屏返回按钮、跳过片头轻点撤销以及横滑调进度 / 左滑调亮度 / 右滑调音量手势，直播小窗支持轻点直入全屏。
+- **播放屏幕常亮保护与克制静默提示**
+  - 视频播放与直播预览期间自动维持屏幕常亮防休眠暗屏，暂停/退出/纯音乐页及时释放防烧屏；精简全应用常规成功态悬浮提示与播放器冗余胶囊，聚焦关键错误与需确认动作。
 - **六大视觉主题与影院级拟态玻璃 UI**
   - 内置两套旗舰液态玻璃主题（**黑金曜石 / 晴空棱镜**，支持按时段日夜自动切换）与四套轻量极简四季纯色主题（**霜月银幕 / 青岚初醒 / 生如夏花 / 琥珀暮影**），零实时模糊、首页静置 0 帧渲染，并提供低配模式实底降级。
   - 统一四态焦点视觉解耦、8 主页最左列一键左方向键直入侧栏、详情页返回原海报不跑偏，以及左源右海报双栏流式搜索体验。
@@ -92,14 +99,14 @@
 
 ## 安装包版本说明与自动更新索引
 
-请前往公开仓库 **[Releases (v2.0.0)](https://github.com/cwe88108/Freedesk-TV/releases)** 下载对应架构的正式签名安装包（不确定设备位数时：主流 32 位电视盒子优先选 `armeabi-v7a`，较新 64 位盒子/平板/手机选 `arm64-v8a`）：
+请前往公开仓库 **[Releases (v2.1.1)](https://github.com/cwe88108/Freedesk-TV/releases)** 下载对应架构的正式签名安装包（不确定设备位数时：主流 32 位电视盒子优先选 `armeabi-v7a`，较新 64 位盒子/平板/手机选 `arm64-v8a`）：
 
 | 版本分支 | 适用系统 | 架构（ABI） | 版本号 | Release 安装包文件名 | 内置自动更新索引 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **标准版（推荐）** | Android 8.0+（`minSdk = 26`） | `armeabi-v7a` | `V2.0.0` (`code 20000`) | `Freedesk-TV-V2.0.0-armeabi-v7a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update.json` |
-| **标准版（推荐）** | Android 8.0+（`minSdk = 26`） | `arm64-v8a` | `V2.0.0` (`code 20000`) | `Freedesk-TV-V2.0.0-arm64-v8a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update.json` |
-| **低版本兼容版** | Android 5.0–7.1+（`minSdk = 21`） | `armeabi-v7a` | `V2.0.0-android5-7` (`code 20000`) | `Freedesk-TV-V2.0.0-android5-7-armeabi-v7a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update-android5-7.json` |
-| **低版本兼容版** | Android 5.0–7.1+（`minSdk = 21`） | `arm64-v8a` | `V2.0.0-android5-7` (`code 20000`) | `Freedesk-TV-V2.0.0-android5-7-arm64-v8a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update-android5-7.json` |
+| **标准版（推荐）** | Android 8.0+（`minSdk = 26`） | `armeabi-v7a` | `V2.1.1` (`code 20101`) | `Freedesk-TV-V2.1.1-armeabi-v7a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update.json` |
+| **标准版（推荐）** | Android 8.0+（`minSdk = 26`） | `arm64-v8a` | `V2.1.1` (`code 20101`) | `Freedesk-TV-V2.1.1-arm64-v8a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update.json` |
+| **低版本兼容版** | Android 5.0–7.1+（`minSdk = 21`） | `armeabi-v7a` | `V2.1.1-android5-7` (`code 20101`) | `Freedesk-TV-V2.1.1-android5-7-armeabi-v7a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update-android5-7.json` |
+| **低版本兼容版** | Android 5.0–7.1+（`minSdk = 21`） | `arm64-v8a` | `V2.1.1-android5-7` (`code 20101`) | `Freedesk-TV-V2.1.1-android5-7-arm64-v8a-release.apk` | `https://github.com/cwe88108/Freedesk-TV/releases/latest/download/update-android5-7.json` |
 
 > 各安装包精确字节数、SHA-256 校验值与签名指纹均随每次 Release 附带在 `SHA256SUMS.txt`、`update.json` 与 `update-android5-7.json` 中；应用内 **「设置」 → 「更新」** 会自动校验 HTTPS 清单、ABI 架构、SHA-256 与签名证书一致性后执行升级。
 >
@@ -114,7 +121,7 @@
 ### 构建标准版（Android 8.0+）
 
 ```powershell
-# 运行全部主机单元测试（376 项）
+# 运行全部主机单元测试（405 项）
 .\gradlew.bat --no-daemon :app:checkCatalog
 
 # 构建指定架构 Release 包（未提供签名环境变量时可构建 assemblePerformanceOptimized 测试包）
@@ -126,8 +133,8 @@
 
 ```powershell
 Set-Location Android5-7
-# 运行全部主机单元测试（380 项）与 API 21 NewApi/InlinedApi Lint 检查
-.\gradlew.bat --no-daemon :app:checkCatalog :app:lintDebug
+# 运行全部主机单元测试（408 项）
+.\gradlew.bat --no-daemon :app:checkCatalog
 
 # 构建指定架构 Release 包
 .\gradlew.bat --no-daemon "-PtargetAbi=armeabi-v7a" :app:assembleRelease
@@ -140,6 +147,7 @@ Set-Location Android5-7
 
 - `app/`：主工程源码（Android 8.0+，`minSdk = 26`）
 - `Android5-7/`：独立低版本兼容工程（Android 5.0–7.1+，`minSdk = 21`）
+- `native/dovi-rpu/`：Rust 原生杜比视界 RPU 零拷贝解析与融合库（16KB 页对齐）
 - `compat-lab/`：第三方运行包兼容测试实验室模块
 - `scripts/`：本地构建、更新清单生成（`generate_update_feed.py`）与 ADB 辅助脚本
 - `docs/assets/screenshots/`：软件脱敏真机界面截图

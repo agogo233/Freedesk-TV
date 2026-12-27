@@ -43,8 +43,8 @@ android {
         applicationId = "com.freedesk.tv"
         minSdk = 26
         targetSdk = 37
-        versionCode = 20000
-        versionName = "2.0.0"
+        versionCode = 20101
+        versionName = "2.1.1"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "UPDATE_FEED_URL", buildConfigString(updateFeedUrl))
         buildConfigField("String", "SOURCE_COMMIT", buildConfigString(sourceCommit))
@@ -162,7 +162,7 @@ tasks.register<JavaExec>("checkCatalog") {
     mainClass.set("org.junit.runner.JUnitCore")
     args("com.freedesk.tv.youtube.SnapshotWriteQueueTest", "com.freedesk.tv.CatalogBatchTest", "com.freedesk.tv.CatalogOptimizationTest", "com.freedesk.tv.youtube.YouTubeAuthorizationRoutingTest", "com.freedesk.tv.CatalogTest", "com.freedesk.tv.PlaybackYouTubeTest", "com.freedesk.tv.youtube.YouTubePageCacheTest", "com.freedesk.tv.youtube.YouTubeHdmiHdrTest",
         "com.freedesk.tv.YouTubeRecommendationsTest", "com.freedesk.tv.YouTubePlayerRecommendationsTest", "com.freedesk.tv.youtube.YouTubeCatalogRoutingTest",
-        "com.freedesk.tv.youtube.YouTubeMusicLockupTest", "com.freedesk.tv.SourceConfigurationTest", "com.freedesk.tv.RepositorySelectionTest", "com.freedesk.tv.DisplayAndSourceManagementTest", "com.freedesk.tv.TvUiPolicyTest", "com.freedesk.tv.UpdateManifestTest", "com.freedesk.tv.youtube.YouTubeAccountProfilesTest", "com.freedesk.tv.SourceCompatibilityTest", "com.freedesk.tv.youtube.YouTubeOAuthProtocolTest", "com.freedesk.tv.OptimizationFixesTest", "com.freedesk.tv.Newwex4kP0RegressionTest", "com.freedesk.tv.BlurayTsAudioTest", "com.freedesk.tv.Batch1EnhancementTest", "com.freedesk.tv.Batch2EnhancementTest", "com.freedesk.tv.Batch3EnhancementTest")
+        "com.freedesk.tv.youtube.YouTubeMusicLockupTest", "com.freedesk.tv.SourceConfigurationTest", "com.freedesk.tv.RepositorySelectionTest", "com.freedesk.tv.DisplayAndSourceManagementTest", "com.freedesk.tv.TvUiPolicyTest", "com.freedesk.tv.UpdateManifestTest", "com.freedesk.tv.youtube.YouTubeAccountProfilesTest", "com.freedesk.tv.SourceCompatibilityTest", "com.freedesk.tv.youtube.YouTubeOAuthProtocolTest", "com.freedesk.tv.OptimizationFixesTest", "com.freedesk.tv.Newwex4kP0RegressionTest", "com.freedesk.tv.BlurayTsAudioTest", "com.freedesk.tv.Batch1EnhancementTest", "com.freedesk.tv.Batch2EnhancementTest", "com.freedesk.tv.Batch3EnhancementTest", "com.freedesk.tv.DolbyVisionP7Test")
     classpath = files(
         layout.buildDirectory.dir("intermediates/built_in_kotlinc/debug/compileDebugKotlin/classes"),
         layout.buildDirectory.dir("intermediates/built_in_kotlinc/debugUnitTest/compileDebugUnitTestKotlin/classes"),

@@ -2,6 +2,7 @@ package com.freedesk.tv
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -12,6 +13,8 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalInputModeManager
 import androidx.compose.ui.text.font.FontWeight
@@ -41,10 +44,15 @@ import kotlinx.coroutines.withContext
         catch (_: Exception) { message = "无法读取当前来源的仓库解析器，请重新读取或返回来源页检查配置" }
         finally { loading = false }
     }
-    TvDialog(close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    TvDialog(close, properties = DialogProperties(usePlatformDefaultWidth = false), constrainToViewport = false) {
         PlayerCinemaOverlay {
-        Box(Modifier.fillMaxSize(), contentAlignment = Alignment.CenterEnd) {
-            TvGlassDrawerSurface(Modifier.fillMaxHeight().fillMaxWidth(0.46f).widthIn(min = 380.dp, max = 520.dp)) {
+        BoxWithConstraints(
+            Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.42f))
+                .pointerInput(close) { detectTapGestures { close() } },
+            contentAlignment = Alignment.CenterEnd,
+        ) {
+            val drawerMod = if (maxWidth < 760.dp) Modifier.fillMaxWidth(0.84f) else Modifier.fillMaxWidth(0.46f).widthIn(min = 380.dp, max = 520.dp)
+            TvGlassDrawerSurface(Modifier.fillMaxHeight().then(drawerMod).pointerInput(Unit) { detectTapGestures { } }) {
             Column(Modifier.fillMaxSize().padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text("默认解析器", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink)

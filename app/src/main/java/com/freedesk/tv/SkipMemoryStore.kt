@@ -42,6 +42,21 @@ internal object SkipMemoryStore {
         ensureLoaded()
     }
 
+    /** 仅绑定文件路径（零磁盘 IO、零线程创建），由统一延迟低优预热或首次读取幂等触发。 */
+    fun bindOnly(context: Context) {
+        storageFile = File(context.applicationContext.filesDir, FILE_NAME)
+    }
+
+    fun warmLoad() = ensureLoaded()
+
+    /** 冷启动专用：主线程仅绑定文件路径，后台守护线程异步加载；极早读取由 ensureLoaded() 幂等兜底。 */
+    fun initAsync(context: Context) {
+        storageFile = File(context.applicationContext.filesDir, FILE_NAME)
+        if (!loaded) {
+            Thread({ runCatching { ensureLoaded() } }, "skip-memory-init").apply { isDaemon = true }.start()
+        }
+    }
+
     internal fun resetForTest() {
         storageFile = null
         loaded = true

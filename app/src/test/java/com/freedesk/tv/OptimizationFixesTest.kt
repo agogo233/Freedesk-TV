@@ -1377,4 +1377,178 @@ class OptimizationFixesTest {
             errorCode = androidx.media3.common.PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
         ))
     }
+
+    @Test fun danmakuRegexFreeParserMatchesXmlIqiyiAndEmojiCleanup() {
+        assertEquals("前方 高能", DanmakuParser.cleanDanmakuText("  前方[捂脸]   高能[doge]  "))
+        assertEquals("", DanmakuParser.cleanDanmakuText("[色]  [狗头]"))
+        assertEquals("保留[超过六个字不删除]标签", DanmakuParser.cleanDanmakuText("保留[超过六个字不删除]标签"))
+
+        val xml = """<i><d p="12.5,1,25,16711680,0,0,0,0">第一条 &amp; 测试[捂脸]</d><D P="2.0,5,25,65280">顶部弹幕</D></i>"""
+        val parsed = DanmakuParser.parseXml(xml)
+        assertEquals(2, parsed.size)
+        assertEquals(2_000L, parsed[0].timeMs)
+        assertEquals(5, parsed[0].mode)
+        assertEquals(0x00FF00, parsed[0].colorRgb)
+        assertEquals("顶部弹幕", parsed[0].text)
+        assertEquals(12_500L, parsed[1].timeMs)
+        assertEquals(0xFF0000, parsed[1].colorRgb)
+        assertEquals("第一条 & 测试", parsed[1].text)
+
+        val iqiyi = """<danmu><bulletInfo><content>燃起来了[666]</content><showTime>3.5</showTime><color>00aaff</color><position>1</position></bulletInfo></danmu>"""
+        val iqParsed = DanmakuParser.parseIqiyiXml(iqiyi)
+        assertEquals(1, iqParsed.size)
+        assertEquals(3_500L, iqParsed[0].timeMs)
+        assertEquals(5, iqParsed[0].mode)
+        assertEquals(0x00AAFF, iqParsed[0].colorRgb)
+        assertEquals("燃起来了", iqParsed[0].text)
+    }
+
+    @Test fun epgStreamingParserBlocksCustomEntityInGzipAndPlaintext() {
+        val evilXml = """<?xml version="1.0"?><!DOCTYPE tv [<!ENTITY xxe "boom">]><tv></tv>""".toByteArray(Charsets.UTF_8)
+        assertTrue(runCatching { EpgParser.parse(evilXml) }.isFailure)
+
+        val gzOut = java.io.ByteArrayOutputStream()
+        java.util.zip.GZIPOutputStream(gzOut).use { it.write(evilXml) }
+        assertTrue(runCatching { EpgParser.parse(gzOut.toByteArray()) }.isFailure)
+    }
+
+    @Test fun doviFusedTransformDelegatesCleanlyForDualTrackBluray() {
+        var probeCalls = 0
+        var convertCalls = 0
+        val mockBackend = object : RpuTransformBackend {
+            override val isNativeAvailable: Boolean = true
+            override val version: String = "mock-fused"
+            override fun probeRpu(data: ByteArray, offset: Int, length: Int): RpuProbeResult {
+                probeCalls++
+                return RpuProbeResult(valid = true, profile = 7, isFel = false, hasCm40 = true, hasL5 = false)
+            }
+            override fun convertP7ToP81(data: ByteArray, offset: Int, length: Int, removeL5: Boolean): ByteArray? {
+                convertCalls++
+                return byteArrayOf(0x7C, 0x01, 0x08, 0x01)
+            }
+            override fun extractL1Pq(data: ByteArray, offset: Int, length: Int, outL1: IntArray): Boolean = false
+        }
+        val coordinator = BlurayDvSessionCoordinator(
+            DolbyVisionInterceptConfig(
+                mediaId = "m-dv-fused",
+                route = DolbyVisionP7Route.CONVERT_P7_TO_P81,
+                removeL5 = true,
+                snoopL1ForSingleLayer = false,
+                backend = mockBackend,
+            )
+        )
+        coordinator.registerElTrack()
+        coordinator.offerElRpu(100_000L, byteArrayOf(0x7C, 0x01, 0x07))
+        var upgraded = false
+        var emitted: ByteArray? = null
+        coordinator.onBlFrame(
+            blBytes = byteArrayOf(0x00, 0x00, 0x00, 0x01, 0x26, 0x01),
+            timeUs = 100_000L,
+            flags = 1,
+            sink = object : BlurayBlFrameSink {
+                override fun onUpgradeToDvP81() { upgraded = true }
+                override fun emitFrame(bytes: ByteArray, timeUs: Long, flags: Int) { emitted = bytes.copyOf() }
+            },
+        )
+        assertTrue(upgraded)
+        assertEquals(1, probeCalls)
+        assertEquals(1, convertCalls)
+        assertEquals(6 + 4 + 4, emitted?.size)
+    }
+
+    @Test fun stableListAndDomainStatesPreserveStructuralEquality() {
+        val m1 = Media("id-1", "src-1", "r-1", "测试影片")
+        val a = StableList(listOf(m1))
+        val b = StableList(listOf(m1))
+        assertEquals(a, b)
+        assertEquals(1, a.size)
+        assertEquals("测试影片", a[0].title)
+
+        val nav1 = NavigationUiState(page = "影视", activeRepository = "repo-a")
+        val nav2 = NavigationUiState(page = "影视", activeRepository = "repo-a")
+        val chrome1 = ChromeStatusState(busy = false, message = "ok")
+        val chrome2 = ChromeStatusState(busy = true, message = "loading")
+        assertEquals(nav1, nav2)
+        assertFalse(chrome1 == chrome2)
+    }
+
+    @Test fun catalogHttpUrlNormalizesUnencodedChineseAndSpacesWhileKeepingSecurityBoundary() {
+        val chineseUrl = CatalogParser.httpUrl("https://config.example.invalid/示例专区")
+        assertTrue(chineseUrl.startsWith("https://config.example.invalid/"))
+        assertFalse(chineseUrl.contains(' '))
+
+        val spacedUrl = CatalogParser.httpUrl("https://config.example.invalid/jk/示例线路 a")
+        assertTrue(spacedUrl.startsWith("https://config.example.invalid/jk/"))
+        assertTrue(spacedUrl.contains("%20"))
+
+        val relativeWithSpace = CatalogParser.httpUrl("./jk/备用 源", "https://config.example.invalid/tv")
+        assertTrue(relativeWithSpace.startsWith("https://config.example.invalid/jk/"))
+        assertTrue(relativeWithSpace.contains("%20"))
+
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            CatalogParser.httpUrl("https://user:pass@config.example.invalid/示例")
+        }
+        org.junit.Assert.assertThrows(IllegalArgumentException::class.java) {
+            CatalogParser.httpUrl("file:///etc/hosts")
+        }
+    }
+
+    @Test fun runtimePackageAllows24MiBSingleDexAndFlagsForegroundPopupGate() {
+        assertEquals(24 * 1024 * 1024, RuntimePackage.MAX_ENTRY_BYTES)
+        val inspection = RuntimeInspection(
+            sha256 = "a".repeat(64),
+            bytes = 4_800_000,
+            md5Checked = false,
+            dexCount = 1,
+            classCount = 100,
+            siteClassFound = true,
+            nativeAbis = listOf("arm64-v8a", "armeabi-v7a"),
+            protectedPayload = false,
+            nativeLoading = true,
+            requiresForegroundPopup = true,
+        )
+        assertTrue(inspection.summary.contains("前台广告弹窗门控"))
+        assertTrue(isSafeHostRuntimeMessage("该第三方运行包内置前台广告弹窗门控，无法在独立后台进程正常解析播放，请切换其他接口"))
+    }
+
+    @Test fun floatingToastSuppressesRoutineSuccessAndKeepsErrorsAndActionPrompts() {
+        assertEquals(2_200L, FLOATING_TOAST_DURATION_MS)
+        assertEquals(1_800L, TOP_BANNER_DURATION_MS)
+
+        // 常规操作成功态与列表态不再弹浮层打扰观感
+        assertFalse(shouldShowFloatingToast(""))
+        assertFalse(shouldShowFloatingToast("   "))
+        assertFalse(shouldShowFloatingToast("已切换内容仓库，旧仓收藏与历史保留"))
+        assertFalse(shouldShowFloatingToast("已启用仓库；其来源已加入影视、直播和搜索范围"))
+        assertFalse(shouldShowFloatingToast("已停用 3 个明确不兼容源"))
+        assertFalse(shouldShowFloatingToast("已批量批准「demo.jar」下 5 个子源（绑定 SHA-256）"))
+        assertFalse(shouldShowFloatingToast("已保存目录读取授权"))
+        assertFalse(shouldShowFloatingToast("已重新读取本地收藏、历史和来源"))
+        assertFalse(shouldShowFloatingToast("诊断已导出，内容与预览一致"))
+        assertFalse(shouldShowFloatingToast("检测到同目录字幕：movie.ass（可在播放器字幕中挂载）"))
+
+        // 异常、警告、不兼容与需用户确认的关键提示必须保留
+        assertTrue(shouldShowFloatingToast("详情读取超时，请重试"))
+        assertTrue(shouldShowFloatingToast("来源解析失败：接口超时"))
+        assertTrue(shouldShowFloatingToast("已启用 3 个兼容动态源，另有 2 个不兼容（可在来源页查看）"))
+        assertTrue(shouldShowFloatingToast("该第三方运行包内置前台广告弹窗门控，无法在独立后台进程正常解析播放，请切换其他接口"))
+        assertTrue(shouldShowFloatingToast("收到手机推送的配置，请确认导入"))
+        assertTrue(shouldShowFloatingToast("迁移包已保存：/storage/emulated/0/Download/Freedesk-TV-migration.json"))
+        assertTrue(shouldShowFloatingToast("局域网权限未开启，NAS 与局域网直播可能无法连接"))
+    }
+
+    @Test fun touchNavigationAutoCollapsesRailAndMapsBackActionsCleanly() {
+        // 平板/手机与触控模式下选定模块后自动折叠悬浮侧栏；纯 TV 遥控器键盘模式保持焦点驱动
+        assertTrue(shouldAutoCollapseRailOnSelect(television = false, isTouchMode = false))
+        assertTrue(shouldAutoCollapseRailOnSelect(television = false, isTouchMode = true))
+        assertTrue(shouldAutoCollapseRailOnSelect(television = true, isTouchMode = true))
+        assertFalse(shouldAutoCollapseRailOnSelect(television = true, isTouchMode = false))
+
+        // 触屏返回优先级：关闭详情 -> 收起展开的侧栏 -> 非首页返回首页 -> 首页已收起时交由系统退出
+        assertEquals(TouchRootBackAction.CLOSE_DETAIL, touchRootBackAction(detail = true, railExpanded = true, home = false))
+        assertEquals(TouchRootBackAction.COLLAPSE_RAIL, touchRootBackAction(detail = false, railExpanded = true, home = true))
+        assertEquals(TouchRootBackAction.COLLAPSE_RAIL, touchRootBackAction(detail = false, railExpanded = true, home = false))
+        assertEquals(TouchRootBackAction.GO_HOME, touchRootBackAction(detail = false, railExpanded = false, home = false))
+        assertEquals(TouchRootBackAction.SYSTEM, touchRootBackAction(detail = false, railExpanded = false, home = true))
+    }
 }

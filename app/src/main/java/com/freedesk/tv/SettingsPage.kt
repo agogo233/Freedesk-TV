@@ -59,6 +59,8 @@ private class PlaybackSettings(preferences: PlaybackPreferences) {
     val udpxyUrl = preferences[PlaybackPreferences.udpxyUrl]
     val audioOffsetMs = preferences[PlaybackPreferences.audioOffsetMs]
     val audioDecoderMode = preferences[PlaybackPreferences.audioDecoderMode]
+    val dolbyVisionP7Mode = preferences[PlaybackPreferences.dolbyVisionP7Mode]
+    val dolbyVisionRemoveL5 = preferences[PlaybackPreferences.dolbyVisionRemoveL5]
     val audioLanguage = preferences[PlaybackPreferences.audioLanguage]
     val subtitleLanguage = preferences[PlaybackPreferences.subtitleLanguage]
     val compatibilityOutput = preferences[PlaybackPreferences.compatibilityOutput]
@@ -486,6 +488,27 @@ private val appearanceInsets = listOf(0, 16, 32, 48)
                             playbackEdit.toggle(PlaybackPreferences.compatibilityOutput)
                         }
                     }
+                    item {
+                        playbackChoiceCard("双层杜比视界 (Profile 7) 策略", "本地、局域网与线上 4K 网盘原盘/Remux 通用；智能适配自动转 P8.1 点亮电视杜比视界") {
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                DolbyVisionP7Mode.entries.forEach { mode ->
+                                    TvAction(mode.label, selected = dolbyVisionP7Mode == mode.key, categoryChip = true, showIcon = false) {
+                                        playbackEdit.set(PlaybackPreferences.dolbyVisionP7Mode, mode.key)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        TvSettingRow(
+                            "杜比视界移除 L5 画面裁剪",
+                            if (dolbyVisionRemoveL5) "已开启" else "关闭（默认）",
+                            supportingText = "P7 转 P8.1 时清除 L5 黑边遮罩，避免个别片源字幕或控条被裁黑",
+                            active = dolbyVisionRemoveL5,
+                        ) {
+                            playbackEdit.toggle(PlaybackPreferences.dolbyVisionRemoveL5)
+                        }
+                    }
                 }
                 "音乐" -> {
                     item { Text("音乐", color = Ink, fontSize = 24.sp, fontWeight = FontWeight.SemiBold) }
@@ -616,7 +639,7 @@ private val appearanceInsets = listOf(0, 16, 32, 48)
                                     TvBadgePill("${state.sources.count { it.runtimeApproved }} 个来源", tint = Amber, solidTint = true)
                                 }
                                 Text("导入配置与执行代码是两次决策：配置保存不执行代码；运行包须预检并显式批准，批准绑定站点、配置摘要与包摘要，任何变化即失效。", color = Muted, fontSize = 14.sp)
-                                TvAction("刷新本地状态", primary = true) { model.refresh(); model.message("已重新读取本地收藏、历史和来源") }
+                                TvAction("刷新本地状态", primary = true) { model.refresh() }
                             }
                         }
                     }

@@ -23,7 +23,8 @@ class LemonMiguRootCauseDeviceTest {
         assumeTrue(args.getString("lemonMiguRootCause") == "true")
         val instrumentation = InstrumentationRegistry.getInstrumentation()
         val context = instrumentation.targetContext
-        val playlistUrl = "https://gh-proxy.org/https://github.com/jia070310/lemonTV/blob/main/iptv-fe.m3u"
+        val playlistUrl = args.getString("playlistUrl").orEmpty()
+        assumeTrue(playlistUrl.isNotBlank())
         val result = JSONObject()
             .put("checkedAt", System.currentTimeMillis())
             .put("appVersion", context.packageManager.getPackageInfo(context.packageName, 0).versionName)

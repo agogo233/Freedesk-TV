@@ -122,6 +122,18 @@ internal fun rootBackAction(detail: Boolean, navigationFocused: Boolean, home: B
     !home -> RootBackAction.GO_HOME
     else -> RootBackAction.SYSTEM
 }
+
+internal enum class TouchRootBackAction { CLOSE_DETAIL, COLLAPSE_RAIL, GO_HOME, SYSTEM }
+internal fun touchRootBackAction(detail: Boolean, railExpanded: Boolean, home: Boolean): TouchRootBackAction = when {
+    detail -> TouchRootBackAction.CLOSE_DETAIL
+    railExpanded -> TouchRootBackAction.COLLAPSE_RAIL
+    !home -> TouchRootBackAction.GO_HOME
+    else -> TouchRootBackAction.SYSTEM
+}
+
+/** 触控模式或非电视设备（平板/手机）上，选定左侧模块或点击右侧区域后应自动收回悬浮侧栏。 */
+internal fun shouldAutoCollapseRailOnSelect(television: Boolean, isTouchMode: Boolean): Boolean =
+    !television || isTouchMode
 internal enum class PlayerBackLayer { PANEL, PREVIEW, CONTROLS, EXIT }
 internal fun playerBackLayer(panel: Boolean, preview: Boolean, controls: Boolean) = when {
     panel -> PlayerBackLayer.PANEL; preview -> PlayerBackLayer.PREVIEW; controls -> PlayerBackLayer.CONTROLS; else -> PlayerBackLayer.EXIT

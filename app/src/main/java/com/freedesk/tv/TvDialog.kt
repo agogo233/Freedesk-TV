@@ -46,7 +46,9 @@ import androidx.tv.material3.Text
 ) {
     val density = LocalDensity.current
     val originView = LocalView.current
+    val display = LocalTvDisplay.current
     val palette = LocalTvPalette.current
+    val hostInputMode = LocalInputModeManager.current
     val effectiveDim = dimAmount ?: palette.dialogDimAmount
     val region = remember { FocusRequester() }
     var hasFocus by remember { mutableStateOf(false) }
@@ -68,28 +70,40 @@ import androidx.tv.material3.Text
             val focusModifier = Modifier.focusRequester(region).onFocusChanged { hasFocus = it.hasFocus && !it.isFocused }.focusGroup()
             if (constrainToViewport) {
                 val scrimColor = if (palette.isDark) Color.Black.copy(alpha = 0.50f) else Color(0xFF0F172A).copy(alpha = 0.40f)
+                val dismissModifier = if (dialogProperties.dismissOnClickOutside) {
+                    Modifier.pointerInput(onDismissRequest) { detectTapGestures { onDismissRequest() } }
+                } else Modifier
                 Box(
                     Modifier
                         .fillMaxSize()
                         .background(scrimColor)
+                        .then(dismissModifier)
                         .windowInsetsPadding(WindowInsets.systemBars.union(WindowInsets.displayCutout))
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                         .then(focusModifier),
                     contentAlignment = Alignment.Center,
-                ) { content() }
+                ) {
+                    Box(Modifier.pointerInput(Unit) { detectTapGestures { } }) { content() }
+                }
             } else {
                 Box(focusModifier) { content() }
             }
             val manager = LocalFocusManager.current
             val inputMode = LocalInputModeManager.current
             val activeWindow = LocalWindowInfo.current.isWindowFocused
-            LaunchedEffect(activeWindow) { if (activeWindow) {
-                withFrameNanos { }
-                if (!hasFocus) { inputMode.requestInputMode(InputMode.Keyboard); withFrameNanos { }; manager.moveFocus(FocusDirection.Next) }
-            } }
+            LaunchedEffect(activeWindow) {
+                if (activeWindow && (display.television || inputMode.inputMode == InputMode.Keyboard)) {
+                    withFrameNanos { }
+                    if (!hasFocus) { inputMode.requestInputMode(InputMode.Keyboard); withFrameNanos { }; manager.moveFocus(FocusDirection.Next) }
+                }
+            }
         }
     }
-    DisposableEffect(Unit) { onDispose { originView.requestFocus() } }
+    DisposableEffect(Unit) {
+        onDispose {
+            if (display.television || hostInputMode.inputMode == InputMode.Keyboard) originView.requestFocus()
+        }
+    }
 }
 
 @Composable internal fun LiveSidePanel(channel: String, inPlayer: Boolean, close: () -> Unit, panelWidth: Float,
@@ -103,7 +117,11 @@ import androidx.tv.material3.Text
     }
     TvDialog(close, DialogProperties(usePlatformDefaultWidth = false), dimAmount = if (inPlayer) .12f else null, constrainToViewport = false) {
         CompositionLocalProvider(LocalTvPalette provides panelPalette, LocalContentColor provides panelPalette.text) {
-            BoxWithConstraints(Modifier.fillMaxSize()) {
+            BoxWithConstraints(
+                Modifier.fillMaxSize()
+                    .background(Color.Black.copy(alpha = if (inPlayer) 0.36f else 0.44f))
+                    .pointerInput(close) { detectTapGestures { close() } },
+            ) {
                 val compact = display.largeText || maxWidth < 760.dp
                 val width = if (compact) .78f else panelWidth
                 val insets = display.controlInsets(maxWidth.value, maxHeight.value)
@@ -121,6 +139,7 @@ import androidx.tv.material3.Text
                 Column(Modifier.align(Alignment.CenterEnd).fillMaxWidth(width).fillMaxHeight().graphicsLayer { alpha = panelFade.value }
                     .background(if (display.lowPower) androidx.compose.ui.graphics.SolidColor(panelPalette.surface) else panelPalette.drawerCardBrush, TvDrawerShape)
                     .border(1.2.dp, if (display.lowPower) androidx.compose.ui.graphics.SolidColor(panelPalette.subtleOutline) else panelPalette.subtleRimBrush, TvDrawerShape)
+                    .pointerInput(Unit) { detectTapGestures { } }
                     .padding(start = 18.dp, end = xInset, top = yInset, bottom = yInset),
                     verticalArrangement = Arrangement.spacedBy(8.dp), content = content)
             }
@@ -149,10 +168,11 @@ import androidx.tv.material3.Text
     }
     TvDialog(::dismiss, DialogProperties(usePlatformDefaultWidth = false), constrainToViewport = false) {
         PlayerCinemaOverlay {
-            Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .48f))
+            BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .48f))
                 .pointerInput(onDismissRequest) { detectTapGestures { dismiss() } }
                 .tvControlPadding(display)) {
-                Box(Modifier.align(Alignment.CenterEnd).widthIn(min = 380.dp, max = 560.dp).fillMaxHeight()
+                val widthMod = if (maxWidth < 680.dp) Modifier.fillMaxWidth(0.86f) else Modifier.widthIn(min = 380.dp, max = 560.dp)
+                Box(Modifier.align(Alignment.CenterEnd).then(widthMod).fillMaxHeight()
                     .graphicsLayer { translationX = (1 - progress.value) * 24.dp.toPx(); alpha = .9f + .1f * progress.value }
                     .pointerInput(Unit) { detectTapGestures { } }) { content() }
             }

@@ -3,6 +3,7 @@ package com.freedesk.tv
 import android.os.Bundle
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -16,6 +17,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -82,16 +84,19 @@ import java.util.concurrent.TimeUnit
             withFrameNanos { }; if (inputRevision == startedAt) rowFocus.requestFocus()
         } else if (inputRevision == startedAt) actionFocus.requestFocus()
     }
-    TvDialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+    TvDialog(::back, properties = DialogProperties(usePlatformDefaultWidth = false), constrainToViewport = false) {
         PlayerCinemaOverlay {
-        Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .42f)).onPreviewKeyEvent { event ->
+        BoxWithConstraints(Modifier.fillMaxSize().background(Color.Black.copy(alpha = .42f))
+            .pointerInput(mode) { detectTapGestures { back() } }
+            .onPreviewKeyEvent { event ->
             if (event.type == KeyEventType.KeyDown && event.key in listOf(Key.DirectionUp, Key.DirectionDown, Key.DirectionRight)) inputRevision++
             if (event.key == Key.Back || mode == "rows" && event.key == Key.DirectionLeft) {
                 if (event.type == KeyEventType.KeyUp) back()
                 true
             } else false
         }, contentAlignment = Alignment.CenterEnd) {
-            TvGlassDrawerSurface(Modifier.fillMaxWidth(.44f).widthIn(min = 380.dp, max = 520.dp).fillMaxHeight()) {
+            val drawerMod = if (maxWidth < 760.dp) Modifier.fillMaxWidth(0.84f) else Modifier.fillMaxWidth(.44f).widthIn(min = 380.dp, max = 520.dp)
+            TvGlassDrawerSurface(Modifier.then(drawerMod).fillMaxHeight().pointerInput(Unit) { detectTapGestures { } }) {
             Column(Modifier.fillMaxSize().padding(22.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("队列 · ${queue.size} 首", fontSize = 24.sp, fontWeight = FontWeight.SemiBold, color = Ink)

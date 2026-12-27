@@ -47,22 +47,49 @@ internal enum class DanmakuArea(val key: String, val label: String, val heightFr
     }
 }
 
-/** 纯 Kotlin 弹幕解析器（支持标准 Bilibili / 弹弹 XML、爱奇艺 bullet XML、腾讯 barrage JSON 与常见社区 JSON，可单测）。 */
+/** 纯 Kotlin 弹幕解析器（零正则单遍流式扫描，支持 Bilibili / 弹弹 XML、爱奇艺 bullet XML、腾讯 barrage JSON 与常见社区 JSON，可单测）。 */
 internal object DanmakuParser {
-    private val XML_ITEM = Regex("""<d\s+p="([^"]+)"[^>]*>(.*?)</d>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val IQIYI_BULLET = Regex("""<bulletInfo>(.*?)</bulletInfo>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val IQIYI_CONTENT = Regex("""<content>(.*?)</content>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-    private val IQIYI_TIME = Regex("""<showTime>(\d+(?:\.\d+)?)</showTime>""", RegexOption.IGNORE_CASE)
-    private val IQIYI_COLOR = Regex("""<color>([0-9a-fA-F]{6})</color>""", RegexOption.IGNORE_CASE)
-    private val IQIYI_POS = Regex("""<position>(\d+)</position>""", RegexOption.IGNORE_CASE)
-    private val BRACKET_EMOJI = Regex("""\[[\u4e00-\u9fa5A-Za-z0-9_]{1,6}\]""")
-    private val MULTI_SPACE = Regex("""\s+""")
+    private fun isEmojiTokenChar(c: Char): Boolean =
+        (c in '\u4e00'..'\u9fa5') || (c in 'A'..'Z') || (c in 'a'..'z') || (c in '0'..'9') || c == '_'
 
-    /** 清理爱奇艺/腾讯常见 [捂脸]/[狗头]/[色] 等文字表情码并规范空白，纯表情弹幕过滤为空串。 */
-    fun cleanDanmakuText(raw: String): String = MULTI_SPACE.replace(
-        BRACKET_EMOJI.replace(raw, ""),
-        " ",
-    ).trim()
+    /** 清理爱奇艺/腾讯常见 [捂脸]/[狗头]/[色] 等文字表情码并规范空白（单遍零正则扫描，零中间字符串）。 */
+    fun cleanDanmakuText(raw: String): String {
+        val len = raw.length
+        if (len == 0) return ""
+        val sb = StringBuilder(len)
+        var i = 0
+        var lastWasSpace = true // 忽略前导空白
+        while (i < len) {
+            val c = raw[i]
+            if (c == '[') {
+                // 匹配 1..6 个汉字/字母/数字/下划线后紧跟 ']'
+                var j = i + 1
+                var count = 0
+                while (j < len && count < 6 && isEmojiTokenChar(raw[j])) {
+                    j++
+                    count++
+                }
+                if (count in 1..6 && j < len && raw[j] == ']') {
+                    i = j + 1
+                    continue
+                }
+            }
+            if (c.isWhitespace()) {
+                if (!lastWasSpace) {
+                    sb.append(' ')
+                    lastWasSpace = true
+                }
+            } else {
+                sb.append(c)
+                lastWasSpace = false
+            }
+            i++
+        }
+        if (sb.isNotEmpty() && sb[sb.length - 1] == ' ') {
+            sb.setLength(sb.length - 1)
+        }
+        return sb.toString()
+    }
 
     fun parseAuto(raw: String): List<DanmakuItem> {
         val trimmed = raw.removePrefix("\uFEFF").trimStart()
@@ -77,35 +104,124 @@ internal object DanmakuParser {
         }
     }
 
+    /** 无回溯单遍扫描 Bilibili / 弹弹 XML（<d p="sec,mode,size,color,...">text</d>），零 Regex 与零 split 数组分配。 */
     fun parseXml(xml: String): List<DanmakuItem> {
         val out = ArrayList<DanmakuItem>(256)
-        for (m in XML_ITEM.findAll(xml)) {
-            if (out.size >= 8_000) break
-            val attrs = m.groupValues[1].split(',')
-            val sec = attrs.getOrNull(0)?.toDoubleOrNull() ?: continue
-            val mode = attrs.getOrNull(1)?.toIntOrNull() ?: 1
-            val color = attrs.getOrNull(3)?.toIntOrNull()?.and(0xFFFFFF) ?: 0xFFFFFF
-            val text = cleanDanmakuText(decodeXmlEntities(m.groupValues[2]))
-            if (text.isNotEmpty() && sec >= 0.0) {
-                out += DanmakuItem((sec * 1000.0).toLong(), text.take(80), mode, color)
+        val len = xml.length
+        var pos = 0
+        while (pos < len && out.size < 8_000) {
+            val tagStart = xml.indexOf('<', pos)
+            if (tagStart < 0 || tagStart + 4 >= len) break
+            val ch = xml[tagStart + 1]
+            if ((ch != 'd' && ch != 'D') || !xml[tagStart + 2].isWhitespace()) {
+                pos = tagStart + 1
+                continue
+            }
+            val tagEnd = xml.indexOf('>', tagStart + 3)
+            if (tagEnd < 0) break
+            val closeStart = xml.indexOf("</d>", tagEnd + 1, ignoreCase = true)
+            if (closeStart < 0) break
+            pos = closeStart + 4
+
+            // 在 [tagStart+3, tagEnd) 中定位 p="..."
+            var pIdx = xml.indexOf("p=\"", tagStart + 2, ignoreCase = true)
+            if (pIdx < 0 || pIdx >= tagEnd) {
+                // 兼容单引号或 p = "..." 稀疏格式
+                pIdx = xml.indexOf("p=", tagStart + 2, ignoreCase = true)
+                if (pIdx < 0 || pIdx >= tagEnd) continue
+                var q = pIdx + 2
+                while (q < tagEnd && xml[q].isWhitespace()) q++
+                if (q >= tagEnd || (xml[q] != '"' && xml[q] != '\'')) continue
+                val quote = xml[q]
+                val pStart = q + 1
+                val pEnd = xml.indexOf(quote, pStart)
+                if (pEnd < 0 || pEnd >= tagEnd) continue
+                parseDTag(xml, pStart, pEnd, tagEnd + 1, closeStart, out)
+            } else {
+                val pStart = pIdx + 3
+                val pEnd = xml.indexOf('"', pStart)
+                if (pEnd < 0 || pEnd >= tagEnd) continue
+                parseDTag(xml, pStart, pEnd, tagEnd + 1, closeStart, out)
             }
         }
         return out.sortedBy { it.timeMs }
     }
 
+    private fun parseDTag(
+        xml: String,
+        pStart: Int,
+        pEnd: Int,
+        bodyStart: Int,
+        bodyEnd: Int,
+        out: ArrayList<DanmakuItem>,
+    ) {
+        // 提取逗号分隔的第 0 (sec)、1 (mode)、3 (color) 字段，不调用 split(',')
+        val c1 = indexOfCharInRange(xml, ',', pStart, pEnd)
+        val secStr = xml.substring(pStart, if (c1 >= 0) c1 else pEnd).trim()
+        val sec = secStr.toDoubleOrNull() ?: return
+        if (sec < 0.0) return
+
+        var mode = 1
+        var color = 0xFFFFFF
+        if (c1 >= 0) {
+            val c2 = indexOfCharInRange(xml, ',', c1 + 1, pEnd)
+            mode = xml.substring(c1 + 1, if (c2 >= 0) c2 else pEnd).trim().toIntOrNull() ?: 1
+            if (c2 >= 0) {
+                val c3 = indexOfCharInRange(xml, ',', c2 + 1, pEnd)
+                if (c3 >= 0) {
+                    val c4 = indexOfCharInRange(xml, ',', c3 + 1, pEnd)
+                    color = xml.substring(c3 + 1, if (c4 >= 0) c4 else pEnd).trim().toIntOrNull()?.and(0xFFFFFF) ?: 0xFFFFFF
+                }
+            }
+        }
+        if (bodyEnd <= bodyStart) return
+        val rawBody = xml.substring(bodyStart, bodyEnd)
+        val decoded = if ('&' in rawBody) decodeXmlEntities(rawBody) else rawBody
+        val text = cleanDanmakuText(decoded)
+        if (text.isNotEmpty()) {
+            out += DanmakuItem((sec * 1000.0).toLong(), text.take(80), mode, color)
+        }
+    }
+
+    private fun indexOfCharInRange(s: String, ch: Char, start: Int, end: Int): Int {
+        for (i in start until end) {
+            if (s[i] == ch) return i
+        }
+        return -1
+    }
+
+    private fun extractSimpleTag(s: String, from: Int, limit: Int, openTag: String, closeTag: String): String? {
+        val openIdx = s.indexOf(openTag, from, ignoreCase = true)
+        if (openIdx < 0 || openIdx >= limit) return null
+        val bodyStart = openIdx + openTag.length
+        val closeIdx = s.indexOf(closeTag, bodyStart, ignoreCase = true)
+        if (closeIdx < 0 || closeIdx > limit) return null
+        return s.substring(bodyStart, closeIdx)
+    }
+
+    /** 无回溯单遍扫描爱奇艺 bulletInfo XML。 */
     fun parseIqiyiXml(xml: String, maxPerSegment: Int = 300): List<DanmakuItem> {
         val raw = ArrayList<DanmakuItem>(256)
-        for (m in IQIYI_BULLET.findAll(xml)) {
-            val block = m.groupValues[1]
-            val contentRaw = IQIYI_CONTENT.find(block)?.groupValues?.get(1) ?: continue
-            val text = cleanDanmakuText(decodeXmlEntities(contentRaw))
+        val len = xml.length
+        var pos = 0
+        while (pos < len) {
+            val start = xml.indexOf("<bulletInfo>", pos, ignoreCase = true)
+            if (start < 0) break
+            val blockStart = start + 12
+            val end = xml.indexOf("</bulletInfo>", blockStart, ignoreCase = true)
+            if (end < 0) break
+            pos = end + 13
+
+            val contentRaw = extractSimpleTag(xml, blockStart, end, "<content>", "</content>") ?: continue
+            val decoded = if ('&' in contentRaw) decodeXmlEntities(contentRaw) else contentRaw
+            val text = cleanDanmakuText(decoded)
             if (text.isEmpty()) continue
-            val sec = IQIYI_TIME.find(block)?.groupValues?.get(1)?.toDoubleOrNull() ?: continue
+            val sec = extractSimpleTag(xml, blockStart, end, "<showTime>", "</showTime>")?.trim()?.toDoubleOrNull() ?: continue
             if (sec < 0.0) continue
-            val colorHex = IQIYI_COLOR.find(block)?.groupValues?.get(1)
-            val color = colorHex?.toIntOrNull(16)?.and(0xFFFFFF) ?: 0xFFFFFF
-            val pos = IQIYI_POS.find(block)?.groupValues?.get(1)?.toIntOrNull() ?: 0
-            val mode = when (pos) {
+            val colorHex = extractSimpleTag(xml, blockStart, end, "<color>", "</color>")?.trim()
+            val color = if (colorHex != null && colorHex.length == 6) colorHex.toIntOrNull(16)?.and(0xFFFFFF) ?: 0xFFFFFF else 0xFFFFFF
+            val posVal = extractSimpleTag(xml, blockStart, end, "<position>", "</position>")?.trim()?.toIntOrNull() ?: 0
+            val mode = when (posVal) {
                 1 -> 5
                 2 -> 4
                 else -> 1

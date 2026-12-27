@@ -12,7 +12,14 @@ data class CachedEpg(val guide: EpgGuide, val fetchedAt: Long)
 internal class ParsedEpg private constructor(private val bytes: ByteArray, val guide: EpgGuide) {
     companion object {
         // Ownership of the fetched bytes transfers here. They must not be mutated after parsing.
-        fun parse(bytes: ByteArray): ParsedEpg = ParsedEpg(bytes, EpgParser.parse(bytes))
+        fun parse(bytes: ByteArray, timeWindowMs: Pair<Long, Long>? = null): ParsedEpg {
+            val guide = EpgParser.parse(bytes, timeWindowMs = timeWindowMs)
+            val effective = if (timeWindowMs != null && guide.programmes.isEmpty() && guide.names.isNotEmpty()) {
+                // 兜底：若 XMLTV 为历史固定日期测试样本，退回全量解析保证零误伤。
+                EpgParser.parse(bytes)
+            } else guide
+            return ParsedEpg(bytes, effective)
+        }
     }
 
     fun digest(): ByteArray = MessageDigest.getInstance("SHA-256").digest(bytes)
@@ -32,7 +39,7 @@ class EpgCache(private val directory: File) {
     }
     private fun file(url: String) = AtomicFile(File(directory, stableId(url)))
     private var lastDecoded: Pair<ByteArray, WeakReference<EpgGuide>>? = null
-    @Synchronized fun read(url: String, now: Long = System.currentTimeMillis()): CachedEpg? = runCatching {
+    @Synchronized fun read(url: String, now: Long = System.currentTimeMillis(), timeWindowMs: Pair<Long, Long>? = null): CachedEpg? = runCatching {
         val atomic = file(url)
         DataInputStream(atomic.openRead()).use { input ->
             require(input.readInt() == 0x45504731) { "节目单缓存格式无效" }
@@ -45,7 +52,7 @@ class EpgCache(private val directory: File) {
             require(input.read() == -1) { "节目单缓存长度不符" }
             val digest = MessageDigest.getInstance("SHA-256").digest(bytes)
             val guide = lastDecoded?.takeIf { it.first.contentEquals(digest) }?.second?.get()
-                ?: EpgParser.parse(bytes).also { lastDecoded = digest to WeakReference(it) }
+                ?: ParsedEpg.parse(bytes, timeWindowMs).guide.also { lastDecoded = digest to WeakReference(it) }
             CachedEpg(guide, fetchedAt)
         }
     }.getOrNull()

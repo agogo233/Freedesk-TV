@@ -36,13 +36,35 @@ internal object ParserHealthMemory {
         }
     }
 
+    /** 仅绑定文件路径（零文件锁、零线程创建），由统一延迟低优预热或首次读取触发加载。 */
+    fun bindOnly(file: File) {
+        storeFile = file
+    }
+
+    fun warmLoad() {
+        val target = storeFile ?: return
+        synchronized(lock) {
+            if (storeFile == target && lastLoadedAt == 0L) loadLocked(force = true)
+        }
+    }
+
+    /** 冷启动专用：主线程不持文件锁、不读盘，后台守护线程异步预热；若提前读取由 reloadIfNeeded() 按需加载。 */
+    fun attachStoreAsync(file: File) {
+        storeFile = file
+        Thread({
+            synchronized(lock) {
+                if (storeFile == file) loadLocked(force = true)
+            }
+        }, "parser-health-init").apply { isDaemon = true }.start()
+    }
+
     fun flush() = persistIfAttached(force = true)
 
     private fun reloadIfNeeded() {
         val target = storeFile ?: return
         val mtime = target.lastModified()
-        if (mtime > lastLoadedAt) {
-            synchronized(lock) { loadLocked(force = false) }
+        if (lastLoadedAt == 0L || mtime > lastLoadedAt) {
+            synchronized(lock) { loadLocked(force = lastLoadedAt == 0L) }
         }
     }
 

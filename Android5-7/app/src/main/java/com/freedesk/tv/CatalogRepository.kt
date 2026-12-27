@@ -82,8 +82,8 @@ class CatalogRepository(private val context: android.content.Context? = null) {
 
     private data class Hop(val code: Int, val url: String, val location: String?, val bytes: ByteArray)
     private companion object {
-        // A shared pool reuses connections; redirects remain subject to our source credential policy.
-        val http = HostHttp.catalog
+        // 延迟初始化 HostHttp.catalog：避免冷启动首帧提前触发 OkHttpClient/SSLContext/Dns 重类加载。
+        val http by lazy(LazyThreadSafetyMode.PUBLICATION) { HostHttp.catalog }
     }
     private suspend fun read(request: okhttp3.Request, limit: Int, client: okhttp3.OkHttpClient = http): Hop = kotlinx.coroutines.suspendCancellableCoroutine { continuation ->
         val call = client.newCall(request)
@@ -261,12 +261,12 @@ class CatalogRepository(private val context: android.content.Context? = null) {
         }
     }
 
-    internal suspend fun fetchEpg(declaration: String): ParsedEpg = kotlinx.coroutines.withTimeoutOrNull(25_000) load@ {
+    internal suspend fun fetchEpg(declaration: String, timeWindowMs: Pair<Long, Long>? = null): ParsedEpg = kotlinx.coroutines.withTimeoutOrNull(25_000) load@ {
         for (url in epgUrlCandidates(declaration)) {
             val result = kotlinx.coroutines.withTimeoutOrNull(8_000) {
                 try {
                     val bytes = fetchResponse(url, limit = EpgParser.MAX_BYTES, timeoutMs = 8_000, allowHttpsDowngrade = true).bytes
-                    val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { ParsedEpg.parse(bytes) }
+                    val parsed = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) { ParsedEpg.parse(bytes, timeWindowMs) }
                     require(parsed.guide.programmes.values.any { it.isNotEmpty() }) { "节目单没有节目" }
                     parsed
                 } catch (failure: kotlinx.coroutines.CancellationException) { throw failure }

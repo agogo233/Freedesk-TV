@@ -3,6 +3,7 @@ package com.freedesk.tv
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.layout.*
@@ -27,6 +28,7 @@ import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.*
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -424,15 +426,22 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                         )
                     }
                 }
+                val keepPreviewAwake = controller != null && channel?.id == playingId &&
+                    previewPlayWhenReady && playerError.isBlank() &&
+                    (playbackState == Player.STATE_READY || playbackState == Player.STATE_BUFFERING)
+                KeepScreenOnEffect(keepPreviewAwake)
                 Box(Modifier.align(Alignment.CenterHorizontally).widthIn(max = maxPreviewWidth).fillMaxWidth()
                     .aspectRatio(16f / 9).clip(RoundedCornerShape(12.dp)).background(Color.Black)
-                    .border(1.dp, SubtleOutline, RoundedCornerShape(12.dp)), contentAlignment = Alignment.Center) {
+                    .border(1.dp, SubtleOutline, RoundedCornerShape(12.dp))
+                    .pointerInput(channel) {
+                        detectTapGestures { channel?.let(::enterFullscreen) }
+                    }, contentAlignment = Alignment.Center) {
                     if (controller != null && channel?.id == playingId) key(compatibilityOutput) { AndroidView(
-                        factory = { context -> videoPlayerView(context, compatibilityOutput).apply { useController = false; isFocusable = false; descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS; player = controller } },
-                        modifier = Modifier.fillMaxSize(), update = { it.player = controller }, onRelease = { it.player = null }) }
+                        factory = { context -> videoPlayerView(context, compatibilityOutput).apply { useController = false; isFocusable = false; keepScreenOn = keepPreviewAwake; descendantFocusability = android.view.ViewGroup.FOCUS_BLOCK_DESCENDANTS; player = controller } },
+                        modifier = Modifier.fillMaxSize(), update = { if (it.keepScreenOn != keepPreviewAwake) it.keepScreenOn = keepPreviewAwake; it.player = controller }, onRelease = { it.keepScreenOn = false; it.player = null }) }
                     else Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         ActionIcon(ActionGlyph.LIVE, Muted, Modifier.size(32.dp))
-                        Text("确认左侧频道开始预览", color = Muted, fontSize = 15.sp)
+                        Text(if (LocalTvDisplay.current.television) "确认左侧频道开始预览" else "点击左侧频道开始预览", color = Muted, fontSize = 15.sp)
                     }
                 }
                 val route = routing?.takeIf { it.channelId == channel?.id }
@@ -448,7 +457,7 @@ private val ProgrammeAnchorSaver = listSaver<Programme?, Any>(
                     pendingPreviewId.isNotBlank() -> "正在解析频道…"
                     channel?.id == playingId && playbackState == Player.STATE_BUFFERING -> route?.message?.takeIf { it.startsWith("正在恢复") } ?: "正在连接频道…"
                     channel?.id == playingId && playbackState == Player.STATE_IDLE -> route?.message.orEmpty()
-                    previewReady -> routeLabel.ifBlank { "频道已就绪 · 确认进入全屏" }
+                    previewReady -> routeLabel.ifBlank { if (LocalTvDisplay.current.television) "频道已就绪 · 确认进入全屏" else "频道已就绪 · 点击画面进入全屏" }
                     else -> ""
                 } }
                 if (previewMessage.isNotBlank()) {

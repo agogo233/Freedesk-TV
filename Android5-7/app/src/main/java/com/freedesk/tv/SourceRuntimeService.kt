@@ -64,7 +64,7 @@ class SourceRuntimeService : Service() {
     override fun onCreate() {
         super.onCreate()
         runCatching { System.setProperty("java.net.preferIPv6Addresses", "false") }
-        ParserHealthMemory.attachStore(java.io.File(cacheDir, "parser-health-v1.json"))
+        ParserHealthMemory.attachStoreAsync(java.io.File(cacheDir, "parser-health-v1.json"))
         val threadCounter = java.util.concurrent.atomic.AtomicInteger(1)
         val proxyCounter = java.util.concurrent.atomic.AtomicInteger(1)
         workExecutor = java.util.concurrent.ThreadPoolExecutor(
@@ -405,7 +405,11 @@ class SourceRuntimeService : Service() {
                                                         )
                                                         throw ProtectedInitException(
                                                             stage = ProtectedInitStage.INIT_INVOKE,
-                                                            message = formatProtectedInitFailure(ProtectedInitStage.INIT_INVOKE, rootErr),
+                                                            message = if (inspection.requiresForegroundPopup) {
+                                                                "该第三方运行包内置前台广告弹窗门控，无法在独立后台进程完成初始化，请切换其他接口"
+                                                            } else {
+                                                                formatProtectedInitFailure(ProtectedInitStage.INIT_INVOKE, rootErr)
+                                                            },
                                                             cause = rootErr,
                                                         )
                                                     }
@@ -513,7 +517,11 @@ class SourceRuntimeService : Service() {
                                 val rootErr = (err as? java.lang.reflect.InvocationTargetException)?.targetException ?: err
                                 throw ProtectedInitException(
                                     stage = ProtectedInitStage.SPIDER_INIT,
-                                    message = formatProtectedInitFailure(ProtectedInitStage.SPIDER_INIT, rootErr),
+                                    message = if (inspection.requiresForegroundPopup) {
+                                        "该第三方运行包内置前台广告弹窗门控，无法在独立后台进程正常解析播放，请切换其他接口"
+                                    } else {
+                                        formatProtectedInitFailure(ProtectedInitStage.SPIDER_INIT, rootErr)
+                                    },
                                     cause = rootErr,
                                 )
                             } ?: throw ProtectedInitException(
@@ -530,7 +538,11 @@ class SourceRuntimeService : Service() {
                                 android.util.Log.w("FreedeskRuntime", "stage=${ProtectedInitStage.SPIDER_INIT} err=${rootErr.javaClass.simpleName}")
                                 throw ProtectedInitException(
                                     stage = ProtectedInitStage.SPIDER_INIT,
-                                    message = formatProtectedInitFailure(ProtectedInitStage.SPIDER_INIT, rootErr),
+                                    message = if (inspection.requiresForegroundPopup) {
+                                        "该第三方运行包内置前台广告弹窗门控，无法在独立后台进程正常解析播放，请切换其他接口"
+                                    } else {
+                                        formatProtectedInitFailure(ProtectedInitStage.SPIDER_INIT, rootErr)
+                                    },
                                     cause = rootErr,
                                 )
                             }
@@ -886,6 +898,23 @@ class SourceRuntimeService : Service() {
         syncProxyBridge(loader, com.github.catvod.Proxy.getPort(), com.github.catvod.Proxy.getLanHost())
     }
 
+    @Suppress("DEPRECATION")
+    override fun onTrimMemory(level: Int) {
+        super.onTrimMemory(level)
+        if (level < TRIM_MEMORY_RUNNING_LOW) return
+        verifiedSourceCache.clear()
+        if (hasActiveMediaPlayback()) return
+        synchronized(instancesLock) {
+            val keep = if (level >= TRIM_MEMORY_BACKGROUND) 1 else 2
+            while (instances.size > keep) {
+                val oldestKey = instances.keys.firstOrNull() ?: break
+                val removed = instances.remove(oldestKey)
+                instanceSnapshot.remove(oldestKey)
+                runCatching { removed?.spider?.destroy() }
+            }
+        }
+    }
+
     private data class CachedDexPackage(
         val fileLength: Long,
         val lastModified: Long,
@@ -934,6 +963,7 @@ internal fun isSafeHostRuntimeMessage(message: String): Boolean {
         "运行包不属于已批准的可执行档案", "没有返回播放地址", "代理会话已满", "此代理任务需要尚未接入的网页解析",
         "来源返回超限", "正在播放的来源会话已满", "站点缺失", "站点已移除",
         "保护壳初始化失败", "保护壳二级加载器未建立", "保护运行包", "保护初始化类", "Spider ABI", "已保护当前播放流",
+        "前台广告弹窗门控",
     )
     return safeTokens.any { it in trimmed }
 }

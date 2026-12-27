@@ -15,6 +15,7 @@ import androidx.compose.foundation.focusable
 import androidx.compose.foundation.gestures.animateScrollBy
 import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
@@ -43,7 +44,15 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.viewinterop.AndroidView
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
+import android.app.Activity
+import android.content.Context
+import android.content.ContextWrapper
+import android.media.AudioManager
 import android.net.Uri
+import android.provider.Settings
+import android.view.WindowManager
+import kotlin.math.abs
 import androidx.media3.common.C
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
@@ -72,6 +81,36 @@ fun timeLabel(ms: Long): String {
 private fun Player.canSeekInCurrentItem(): Boolean =
     duration > 0 && isCurrentMediaItemSeekable && isCommandAvailable(Player.COMMAND_SEEK_IN_CURRENT_MEDIA_ITEM)
 
+private tailrec fun Context.findHostActivity(): Activity? = when (this) {
+    is Activity -> this
+    is ContextWrapper -> baseContext.findHostActivity()
+    else -> null
+}
+
+/**
+ * 播放期间同时维持 View.keepScreenOn 与宿主 Activity Window 的 FLAG_KEEP_SCREEN_ON，
+ * 防止电视/盒子系统在无遥控操作十余分钟后自动变暗或进入屏保；暂停或退出即刻释放，避免 OLED 烧屏。
+ */
+@Composable
+internal fun KeepScreenOnEffect(enabled: Boolean) {
+    val view = LocalView.current
+    val context = LocalContext.current
+    val activity = remember(context) { context.findHostActivity() }
+    DisposableEffect(view, activity, enabled) {
+        view.keepScreenOn = enabled
+        val window = activity?.window
+        if (enabled) {
+            window?.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        } else {
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+        onDispose {
+            view.keepScreenOn = false
+            window?.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        }
+    }
+}
+
 internal suspend fun readPlaybackDescription(payload: String): Media? = withContext(Dispatchers.Default) {
     android.os.Trace.beginSection("PlaybackScreen.decodeDescription")
     try { runCatching { Media.from(JSONObject(payload)) }.getOrNull() }
@@ -89,6 +128,7 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     val moreListState = rememberLazyListState()
     var position by remember { mutableLongStateOf(0) }
     var duration by remember { mutableLongStateOf(0) }
+    val leafProgressFlow = remember(controller) { kotlinx.coroutines.flow.MutableStateFlow(PlaybackTick()) }
     var playing by remember { mutableStateOf(controller.isPlaying) }
     var seekButtonsEnabled by remember(controller) { mutableStateOf(controller.canSeekInCurrentItem()) }
     var liveWindowSeekable by remember(controller) {
@@ -100,7 +140,7 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     var topBannerKey by remember { mutableIntStateOf(0) }
     LaunchedEffect(topBannerKey) {
         if (topBannerText.isNotBlank()) {
-            delay(4000L)
+            delay(TOP_BANNER_DURATION_MS)
             topBannerText = ""
         }
     }
@@ -123,6 +163,8 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     val audioOffsetMs = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.audioOffsetMs].coerceIn(-2000, 2000) }
     val audioDecoderMode = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.audioDecoderMode] }
     val hdrColorMode = remember(playbackPreferences, preferenceRevision) { HdrColorMode.fromKey(playbackPreferences[PlaybackPreferences.hdrColorMode]) }
+    val dolbyVisionP7Mode = remember(playbackPreferences, preferenceRevision) { DolbyVisionP7Mode.fromKey(playbackPreferences[PlaybackPreferences.dolbyVisionP7Mode]) }
+    val dolbyVisionRemoveL5 = remember(playbackPreferences, preferenceRevision) { playbackPreferences[PlaybackPreferences.dolbyVisionRemoveL5] }
     val subtitleStylePreset = remember(playbackPreferences, preferenceRevision) { SubtitleStylePreset.fromKey(playbackPreferences[PlaybackPreferences.subtitleStylePreset]) }
     LaunchedEffect(audioOffsetMs) { AudioSyncController.setOffsetMs(audioOffsetMs) }
     var skipWebDavStatus by remember { mutableStateOf("") }
@@ -529,6 +571,15 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
         }
         val key = "${media.id}|${currentEpisode.name}|$embeddedDanmakuUrl"
         if (danmakuLoadedKey == key && danmakuSearchTrigger == 0 && danmakuItems.isNotEmpty()) return@LaunchedEffect
+        // 自动弹幕检索错峰至首帧起播后（避免与视频首帧解码/建连争抢 CPU 与 GC）；手动搜弹幕立即执行。
+        if (danmakuSearchTrigger == 0) {
+            var waited = 0L
+            while (!controller.isPlaying && waited < 450L) {
+                delay(50L)
+                waited += 50L
+            }
+            delay(350L)
+        }
         danmakuSearching = true
         try {
             val result = DanmakuRepository.searchByTitle(
@@ -540,7 +591,9 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             danmakuItems = result.items
             danmakuSummary = result.label
             danmakuLoadedKey = key
-            if (result.items.isNotEmpty()) position = controller.currentPosition
+            if (result.items.isNotEmpty()) {
+                leafProgressFlow.value = PlaybackTick(controller.currentPosition, controller.duration)
+            }
         } catch (c: kotlinx.coroutines.CancellationException) {
             throw c
         } catch (e: Throwable) {
@@ -561,26 +614,49 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
     }
     val useGlColorCorrection = !music && activeColorTransform != VideoColorTransform.NONE
     val danmakuActive = !live && !music && danmakuEnabled && danmakuItems.isNotEmpty()
-    val needsPlaybackProgress = (visible && !liveSidePanelOpen) || music || subtitleFile != null ||
-        (!live && !music && (showMiniProgressWhenHidden || activeIntroMs > 0L || activeOutroMs > 0L))
-    val needsTelemetry = !music && !liveSidePanelOpen && (visible || showSpeedHudWhenHidden)
-    val (speedLabel, clockLabel) = rememberPlayerTelemetry(needsTelemetry)
-    LaunchedEffect(controller, needsPlaybackProgress, activeIntroMs, activeOutroMs, autoNext, currentMedia?.id, nextEpisode?.url) {
-        if (!needsPlaybackProgress) return@LaunchedEffect
+    val needsTopProgress = (visible && !liveSidePanelOpen) || music || panel == "片头片尾" || panel == "快速换源"
+    val needsLeafProgress = !needsTopProgress && !music && (subtitleFile != null || (!live && showMiniProgressWhenHidden))
+    val needsSkipWatcher = !live && !music && (activeIntroMs > 0L || (autoNext && activeOutroMs > 0L))
+    // 顶部玻璃胶囊网速与时钟仅在控制条可见时在顶层订阅；隐藏态网速下沉至独立叶子组件，消除顶层周期重组。
+    val needsTopTelemetry = !music && !liveSidePanelOpen && visible
+    val (speedLabel, clockLabel) = rememberPlayerTelemetry(needsTopTelemetry)
+    // 1. 顶层进度：仅在控制条展开、音乐歌词页或片头片尾/快速换源抽屉打开时更新顶层状态。
+    LaunchedEffect(controller, needsTopProgress) {
+        if (!needsTopProgress) return@LaunchedEffect
         while (true) {
-            position = controller.currentPosition
-            duration = controller.duration
+            val pos = controller.currentPosition
+            val dur = controller.duration
+            position = pos
+            duration = dur
+            leafProgressFlow.value = PlaybackTick(pos, dur)
             liveWindowSeekable = controller.isCurrentMediaItemLive && controller.isCurrentMediaItemSeekable
             seekButtonsEnabled = controller.canSeekInCurrentItem()
+            delay(500L)
+        }
+    }
+    // 2. 隐藏控制条时的叶子进度：仅写入 StateFlow，由迷你进度条/外挂字幕独立叶子组件消费，顶层 0 重组。
+    LaunchedEffect(controller, needsLeafProgress) {
+        if (!needsLeafProgress) return@LaunchedEffect
+        while (true) {
+            leafProgressFlow.value = PlaybackTick(controller.currentPosition, controller.duration)
+            delay(500L)
+        }
+    }
+    // 3. 片头/片尾自动跳过守护：纯协程局部变量读取，不触碰任何 Compose 状态，全屏观影 0 重组。
+    LaunchedEffect(controller, needsSkipWatcher, activeIntroMs, activeOutroMs, autoNext, currentMedia?.id, nextEpisode?.url) {
+        if (!needsSkipWatcher) return@LaunchedEffect
+        while (true) {
             val itemId = controller.currentMediaItem?.mediaId.orEmpty()
-            if (!live && !music && itemId.isNotBlank() && controller.isPlaying && duration > 30_000L) {
-                if (activeIntroMs > 0L && activeIntroMs < duration - 10_000L && position in 0L until (activeIntroMs - 1_500L) && skippedIntroItemId != itemId) {
+            val dur = controller.duration
+            val pos = controller.currentPosition
+            if (itemId.isNotBlank() && controller.isPlaying && dur > 30_000L) {
+                if (activeIntroMs > 0L && activeIntroMs < dur - 10_000L && pos in 0L until (activeIntroMs - 1_500L) && skippedIntroItemId != itemId) {
                     skippedIntroItemId = itemId
                     controller.seekTo(activeIntroMs)
                     skipToastIntroMs = activeIntroMs
                     skipToastKey++
                 }
-                if (autoNext && activeOutroMs > 0L && duration > 60_000L && position >= duration - activeOutroMs && skippedOutroItemId != itemId) {
+                if (autoNext && activeOutroMs > 0L && dur > 60_000L && pos >= dur - activeOutroMs && skippedOutroItemId != itemId) {
                     val media = currentMedia
                     val line = currentLineObj
                     val next = nextEpisode
@@ -695,17 +771,21 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             visible = true; true
         } else false
     }.focusable()) {
+        val keepScreenAwake = !music && (playing || status == "缓冲中…")
+        KeepScreenOnEffect(keepScreenAwake)
         Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
             if (useGlColorCorrection) {
                 key("gl-hdr-correct") {
                     AndroidView(
                         factory = { ctx ->
                             HdrColorCorrectingVideoView(ctx).apply {
+                                keepScreenOn = keepScreenAwake
                                 attachPlayer(controller)
                             }
                         },
                         modifier = Modifier.fillMaxSize(),
                         update = { view ->
+                            if (view.keepScreenOn != keepScreenAwake) view.keepScreenOn = keepScreenAwake
                             view.attachPlayer(controller)
                             view.updateConfig(
                                 transform = activeColorTransform,
@@ -717,6 +797,7 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                             if (videoSurface !== view) videoSurface = view
                         },
                         onRelease = { view ->
+                            view.keepScreenOn = false
                             if (videoSurface === view) videoSurface = null
                             view.releaseResources()
                         },
@@ -725,12 +806,14 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             } else {
                 key(compatibilityOutput && !music) { AndroidView(factory = { context -> videoPlayerView(context, compatibilityOutput && !music).apply {
                     useController = false; player = controller; isFocusable = false
+                    keepScreenOn = keepScreenAwake
                     descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
                 } }, modifier = aspectModeContainerModifier(aspectMode), update = { view ->
+                    if (view.keepScreenOn != keepScreenAwake) view.keepScreenOn = keepScreenAwake
                     if (view.player !== controller) view.player = controller
                     applyPlaybackAspectMode(view, aspectMode)
                     if (videoSurface !== view.videoSurfaceView) videoSurface = view.videoSurfaceView
-                }, onRelease = { if (videoSurface === it.videoSurfaceView) videoSurface = null; it.player = null }) }
+                }, onRelease = { it.keepScreenOn = false; if (videoSurface === it.videoSurfaceView) videoSurface = null; it.player = null }) }
             }
         }
         if (danmakuActive) {
@@ -759,8 +842,9 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
         val topVideoBadge = if (!music && currentItem != null) {
             val size = controller.videoSize
             val tracks = controller.currentTracks
-            remember(size, tracks, activeColorTransform) {
-                currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO), activeColorTransform)
+            val dvSnap = DvRuntimeTracker.snapshot().takeIf { it.mediaId == currentItem?.mediaId }
+            remember(size, tracks, activeColorTransform, dvSnap) {
+                currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO), activeColorTransform, dvSnap)
             }
         } else ""
         val topAudioBadge = if (!music && currentItem != null) {
@@ -781,6 +865,116 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             }
         } else ""
         val bufferedAheadSec = if (duration > 0L) ((controller.bufferedPosition - position).coerceAtLeast(0L) / 1000L) else 0L
+        var touchGestureHud by remember { mutableStateOf("") }
+        var touchGestureDragging by remember { mutableStateOf(false) }
+        var touchGestureSeq by remember { mutableIntStateOf(0) }
+        LaunchedEffect(touchGestureSeq, touchGestureDragging) {
+            if (!touchGestureDragging && touchGestureHud.isNotBlank()) {
+                delay(750L)
+                touchGestureHud = ""
+            }
+        }
+        val latestDuration by rememberUpdatedState(duration)
+        val latestLive by rememberUpdatedState(live)
+        val latestLiveSeekable by rememberUpdatedState(liveWindowSeekable)
+        Box(
+            Modifier.matchParentSize()
+                .semantics { contentDescription = "播放画面，轻点显示或隐藏控件，滑动调节亮度、音量或进度" }
+                .pointerInput(Unit) { detectTapGestures { lastInteraction++; visible = !visible } }
+                .then(
+                    if (!music) Modifier.pointerInput(controller) {
+                        var mode = 0 // 0=undecided, 1=seek, 2=brightness, 3=volume
+                        var startX = 0f
+                        var totalDx = 0f
+                        var totalDy = 0f
+                        var startPosMs = 0L
+                        var pendingSeekMs = -1L
+                        var startBrightness = 0.5f
+                        var startVolume = 0f
+                        var maxVolume = 15
+                        val audioMgr = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+                        val hostActivity = context.findHostActivity()
+                        detectDragGestures(
+                            onDragStart = { offset ->
+                                mode = 0
+                                startX = offset.x
+                                totalDx = 0f
+                                totalDy = 0f
+                                startPosMs = controller.currentPosition.coerceAtLeast(0L)
+                                pendingSeekMs = -1L
+                                val lp = hostActivity?.window?.attributes
+                                val curWinBright = lp?.screenBrightness ?: -1f
+                                startBrightness = if (curWinBright in 0f..1f) curWinBright else {
+                                    runCatching { Settings.System.getInt(context.contentResolver, Settings.System.SCREEN_BRIGHTNESS) / 255f }
+                                        .getOrDefault(0.5f).coerceIn(0.05f, 1f)
+                                }
+                                maxVolume = (audioMgr?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 15).coerceAtLeast(1)
+                                startVolume = (audioMgr?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: 0).toFloat()
+                                touchGestureDragging = true
+                            },
+                            onDragEnd = {
+                                if (mode == 1 && pendingSeekMs >= 0L && controller.canSeekInCurrentItem()) {
+                                    controller.seekTo(pendingSeekMs)
+                                    lastInteraction++
+                                }
+                                touchGestureDragging = false
+                                touchGestureSeq++
+                            },
+                            onDragCancel = {
+                                touchGestureDragging = false
+                                touchGestureSeq++
+                            },
+                            onDrag = { change, dragAmount ->
+                                totalDx += dragAmount.x
+                                totalDy += dragAmount.y
+                                if (mode == 0 && (abs(totalDx) > 22f || abs(totalDy) > 22f)) {
+                                    mode = if (abs(totalDx) > abs(totalDy)) {
+                                        if ((!latestLive || latestLiveSeekable) && latestDuration > 0L && controller.canSeekInCurrentItem()) 1 else -1
+                                    } else {
+                                        if (startX < size.width / 2f) 2 else 3
+                                    }
+                                }
+                                when (mode) {
+                                    1 -> {
+                                        change.consume()
+                                        val dur = latestDuration
+                                        if (dur > 0L) {
+                                            val spanMs = dur.coerceAtMost(120_000L).coerceAtLeast(20_000L)
+                                            val deltaMs = (totalDx / size.width.coerceAtLeast(1) * spanMs).toLong()
+                                            val target = (startPosMs + deltaMs).coerceIn(0L, dur)
+                                            pendingSeekMs = target
+                                            val sign = if (deltaMs >= 0L) "+" else "-"
+                                            touchGestureHud = "进度 ${timeLabel(target)} / ${timeLabel(dur)}（$sign${abs(deltaMs) / 1000}s）"
+                                        }
+                                    }
+                                    2 -> {
+                                        change.consume()
+                                        val w = hostActivity?.window
+                                        if (w != null) {
+                                            val next = (startBrightness - totalDy / (size.height.coerceAtLeast(1) * 0.65f)).coerceIn(0.02f, 1f)
+                                            val attrs = w.attributes
+                                            attrs.screenBrightness = next
+                                            w.attributes = attrs
+                                            touchGestureHud = "亮度 ${(next * 100).toInt()}%"
+                                        }
+                                    }
+                                    3 -> {
+                                        change.consume()
+                                        if (audioMgr != null) {
+                                            val nextVol = (startVolume - (totalDy / (size.height.coerceAtLeast(1) * 0.65f)) * maxVolume).coerceIn(0f, maxVolume.toFloat())
+                                            val volInt = nextVol.toInt().coerceIn(0, maxVolume)
+                                            if (audioMgr.getStreamVolume(AudioManager.STREAM_MUSIC) != volInt) {
+                                                audioMgr.setStreamVolume(AudioManager.STREAM_MUSIC, volInt, 0)
+                                            }
+                                            touchGestureHud = "音量 ${(volInt * 100 / maxVolume)}%"
+                                        }
+                                    }
+                                }
+                            },
+                        )
+                    } else Modifier,
+                ),
+        )
         if (!music) {
             PlayerTopGlassCapsules(
                 visible = visible && !liveSidePanelOpen && panel.isBlank(),
@@ -794,15 +988,13 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                 clockLabel = clockLabel,
                 safeInset = safeInset,
                 modifier = Modifier.align(Alignment.TopCenter),
+                onBack = { exitPlayback(stop = !live) },
             )
-            if (!visible && !liveSidePanelOpen && panel.isBlank()) {
-                PlayerHiddenMinimalHud(
+            if (!visible && !liveSidePanelOpen && panel.isBlank() && (showSpeedHudWhenHidden || (!live && showMiniProgressWhenHidden))) {
+                PlayerHiddenMinimalHudSlot(
                     showSpeedHud = showSpeedHudWhenHidden,
-                    showMiniProgress = showMiniProgressWhenHidden,
-                    speedLabel = speedLabel,
-                    clockLabel = clockLabel,
-                    position = position,
-                    duration = duration,
+                    showMiniProgress = !live && showMiniProgressWhenHidden,
+                    progressFlow = leafProgressFlow,
                     safeInset = safeInset,
                 )
             }
@@ -811,10 +1003,26 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                 visible = skipToastIntroMs > 0L && panel.isBlank(),
                 controlsVisible = visible && !liveSidePanelOpen,
                 safeInset = safeInset,
+                onUndo = {
+                    skipToastIntroMs = 0L
+                    if (controller.canSeekInCurrentItem()) controller.seekTo(0L)
+                    topBannerText = "已撤销片头跳过，回到 00:00"
+                    topBannerKey++
+                },
             )
         }
-        Box(Modifier.matchParentSize().semantics { contentDescription = "播放画面，轻点显示或隐藏控件" }
-            .pointerInput(Unit) { detectTapGestures { lastInteraction++; visible = !visible } })
+        if (touchGestureHud.isNotBlank() && !liveSidePanelOpen && panel.isBlank()) {
+            Box(
+                Modifier
+                    .align(Alignment.Center)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color(0xCC14110E))
+                    .border(1.dp, Color(0x7AE5B358), RoundedCornerShape(16.dp))
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+            ) {
+                Text(touchGestureHud, color = Color(0xFFFAF6EE), fontSize = 18.sp, fontWeight = FontWeight.SemiBold)
+            }
+        }
         // 起播解析或缓冲且未展开控制条时，仅显示极简无弹窗感的居中轻量文字，出帧即隐、零静置重绘。
         if (!music && !visible && !liveSidePanelOpen && panel.isBlank() && sessionError.isBlank() &&
             (currentItem == null || status == "缓冲中…")
@@ -879,36 +1087,15 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             }
             }
         }
-        val activeSubtitle = if (music || subtitleFile == null) null else if (controller.isCurrentMediaItemLive) null else subtitleFile?.active(position, subtitleOffset)
-        if (activeSubtitle != null) Box(Modifier.align(Alignment.BottomCenter).padding(start = 72.dp, end = 72.dp, bottom = (if (visible) maxOf(subtitleBottom, 200) else subtitleBottom).dp)) {
-            val (subBg, subColor, subShadow) = when (subtitleStylePreset) {
-                SubtitleStylePreset.OUTLINE -> Triple(
-                    Color.Transparent,
-                    Color.White,
-                    Shadow(color = Color.Black.copy(alpha = 0.95f), offset = Offset(2.5f, 2.5f), blurRadius = 6f),
-                )
-                SubtitleStylePreset.CINEMA_GOLD -> Triple(
-                    Color(0x66000000),
-                    Color(0xFFF8DDA0),
-                    Shadow(color = Color.Black.copy(alpha = 0.92f), offset = Offset(2f, 2f), blurRadius = 5f),
-                )
-                SubtitleStylePreset.BOX -> Triple(
-                    Color(0xA6000000),
-                    Color.White,
-                    Shadow(color = Color.Black.copy(alpha = 0.7f), offset = Offset(1f, 1f), blurRadius = 2f),
-                )
-            }
-            Text(
-                activeSubtitle.text,
-                style = TextStyle(
-                    color = subColor,
-                    fontSize = subtitleSize.sp,
-                    fontWeight = FontWeight.SemiBold,
-                    shadow = subShadow,
-                ),
-                modifier = Modifier
-                    .background(subBg, RoundedCornerShape(10.dp))
-                    .padding(horizontal = 18.dp, vertical = 8.dp),
+        if (!music && subtitleFile != null && !live) {
+            ExternalSubtitleOverlay(
+                subtitleFile = subtitleFile!!,
+                subtitleOffset = subtitleOffset,
+                subtitleSize = subtitleSize,
+                subtitleBottom = if (visible) maxOf(subtitleBottom, 200) else subtitleBottom,
+                subtitleStylePreset = subtitleStylePreset,
+                progressFlow = leafProgressFlow,
+                modifier = Modifier.align(Alignment.BottomCenter),
             )
         }
         PlayerChrome(Modifier.align(Alignment.BottomCenter).fillMaxWidth(), visible && panel.isBlank() && !liveSidePanelOpen, safeInset) {
@@ -918,8 +1105,9 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
             val badge = if (!music && currentItem != null) {
                 val size = controller.videoSize
                 val tracks = controller.currentTracks
-                remember(size, tracks, activeColorTransform) {
-                    currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO), activeColorTransform)
+                val dvSnap = DvRuntimeTracker.snapshot().takeIf { it.mediaId == currentItem?.mediaId }
+                remember(size, tracks, activeColorTransform, dvSnap) {
+                    currentVideoBadge(size.width, size.height, selectedPlaybackFormat(tracks, C.TRACK_TYPE_VIDEO), activeColorTransform, dvSnap)
                 }
             } else ""
             if (music) {
@@ -960,7 +1148,8 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                             )
                         }
                         if (!live) {
-                            Text("左右键快退/快进 ${seekStep} 秒", color = Muted, fontSize = 13.sp, maxLines = 1)
+                            val isTv = LocalTvDisplay.current.television
+                            Text(if (isTv) "左右键快退/快进 ${seekStep} 秒" else "横滑调进度 · 左滑亮度 · 右滑音量", color = Muted, fontSize = 13.sp, maxLines = 1)
                         } else {
                             Text(liveRoute?.message?.ifBlank { "多路并发优选就绪" } ?: "多路并发优选就绪", color = Muted, fontSize = 13.sp, maxLines = 1)
                         }
@@ -1107,8 +1296,6 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                             val entries = PlaybackAspectMode.entries
                             val next = entries[(entries.indexOf(aspectMode) + 1) % entries.size]
                             playbackEdit.set(PlaybackPreferences.aspectMode, next.key)
-                            topBannerText = "画面比例：${next.label}"
-                            topBannerKey++
                         }
                     }
                     item { TvAction("音轨", Modifier.focusRequester(audioFocus), showIcon = false, categoryChip = true) { openPanel("音轨", audioFocus) } }
@@ -1459,6 +1646,54 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                     }
                     item {
                         Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            val dvSnapNow = DvRuntimeTracker.snapshot().takeIf { it.mediaId == currentItem?.mediaId }
+                            val dvP7Hint = dvSnapNow?.activeRoute?.let {
+                                "双层杜比视界 P7（当前：${it.displayLabel}）"
+                            } ?: "双层杜比视界 P7（切换立即重载）"
+                            Text(dvP7Hint, color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
+                            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                                DolbyVisionP7Mode.entries.forEach { mode ->
+                                    val isCur = dolbyVisionP7Mode == mode
+                                    TvAction(
+                                        if (isCur) "✓ ${mode.label}" else mode.label,
+                                        selected = isCur,
+                                        showIcon = false,
+                                        categoryChip = true,
+                                    ) {
+                                        playbackEdit.set(PlaybackPreferences.dolbyVisionP7Mode, mode.key)
+                                        uiScope.launch {
+                                            delay(120)
+                                            runCatching {
+                                                controller.sendCustomCommand(
+                                                    androidx.media3.session.SessionCommand(RELOAD_DV_PIPELINE, android.os.Bundle.EMPTY),
+                                                    android.os.Bundle.EMPTY,
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                                TvAction(
+                                    if (dolbyVisionRemoveL5) "移除 L5 裁剪：开" else "移除 L5 裁剪：关",
+                                    selected = dolbyVisionRemoveL5,
+                                    showIcon = false,
+                                    categoryChip = true,
+                                ) {
+                                    playbackEdit.toggle(PlaybackPreferences.dolbyVisionRemoveL5)
+                                    uiScope.launch {
+                                        delay(120)
+                                        runCatching {
+                                            controller.sendCustomCommand(
+                                                androidx.media3.session.SessionCommand(RELOAD_DV_PIPELINE, android.os.Bundle.EMPTY),
+                                                android.os.Bundle.EMPTY,
+                                            )
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    item {
+                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                             Text("音频解码策略（重播生效）", color = Amber, fontSize = 15.sp, fontWeight = FontWeight.Medium)
                             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                                 listOf("AUTO" to "硬解+FFmpeg自动", "FFMPEG_PREFER" to "音频软解优先").forEach { (key, label) ->
@@ -1470,8 +1705,6 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                                         categoryChip = true,
                                     ) {
                                         playbackEdit.set(PlaybackPreferences.audioDecoderMode, key)
-                                        topBannerText = "已切为「$label」，切集或重新起播生效"
-                                        topBannerKey++
                                     }
                                 }
                             }
@@ -1525,6 +1758,11 @@ internal suspend fun readPlaybackDescription(payload: String): Media? = withCont
                 val hasVideo = controller.currentTracks.groups.any { it.type == C.TRACK_TYPE_VIDEO && it.isSelected }
                 item { Text(if (hasVideo && actualVideoSize.width > 0 && actualVideoSize.height > 0) "播放器报告视频尺寸 · ${actualVideoSize.width}×${actualVideoSize.height}" else "播放器报告视频尺寸 · 未报告", color = Ink) }
                 item { Text(declaredVideoInfo(videoFormat), color = Ink) }
+                dolbyVisionDiagnosticLines(
+                    caps = queryDolbyVisionDeviceCaps(context),
+                    dvState = DvRuntimeTracker.snapshot().takeIf { it.mediaId == currentItem?.mediaId } ?: DvPlaybackRuntimeState(),
+                    engineVersion = DoviRpuEngine.version,
+                ).forEach { line -> item { Text(line, color = Ink) } }
                 item { Text(declaredAudioInfo(audioFormat), color = Ink) }
                 measuredAudioInfo(playbackInfo, currentItem?.mediaId.orEmpty()).forEach { line -> item { Text(line, color = Ink) } }
                 measuredLoadInfo(playbackInfo, currentItem?.mediaId.orEmpty()).forEach { line -> item { Text(line, color = Ink) } }
@@ -1799,4 +2037,76 @@ private fun redactedPlaybackUrl(url: String): String = when {
     url.startsWith("content:") -> "本地文件（路径已隐藏）"
     url.startsWith("http://") || url.startsWith("https://") -> runCatching { android.net.Uri.parse(url).host.orEmpty() }.getOrDefault("").ifBlank { "远程地址（主机已隐藏）" }
     else -> url.substringBefore(':') + " 地址（详情已隐藏）"
+}
+
+@Immutable
+private data class PlaybackTick(val positionMs: Long = 0L, val durationMs: Long = 0L)
+
+/** 隐藏控制条期间的极简网速/迷你进度条叶子容器：仅自身响应时间与网速变化，阻断顶层 PlaybackScreen 周期重组。 */
+@Composable
+private fun BoxScope.PlayerHiddenMinimalHudSlot(
+    showSpeedHud: Boolean,
+    showMiniProgress: Boolean,
+    progressFlow: kotlinx.coroutines.flow.StateFlow<PlaybackTick>,
+    safeInset: Int,
+) {
+    val (speedLabel, clockLabel) = rememberPlayerTelemetry(showSpeedHud)
+    val tick = if (showMiniProgress) progressFlow.collectAsState().value else PlaybackTick()
+    PlayerHiddenMinimalHud(
+        showSpeedHud = showSpeedHud,
+        showMiniProgress = showMiniProgress,
+        speedLabel = speedLabel,
+        clockLabel = clockLabel,
+        position = tick.positionMs,
+        duration = tick.durationMs,
+        safeInset = safeInset,
+    )
+}
+
+/** 外挂字幕叶子浮层：仅自身订阅播放进度，避免字幕渲染触发整页 PlaybackScreen 重组。 */
+@Composable
+private fun ExternalSubtitleOverlay(
+    subtitleFile: SubtitleFile,
+    subtitleOffset: Long,
+    subtitleSize: Int,
+    subtitleBottom: Int,
+    subtitleStylePreset: SubtitleStylePreset,
+    progressFlow: kotlinx.coroutines.flow.StateFlow<PlaybackTick>,
+    modifier: Modifier = Modifier,
+) {
+    val tick by progressFlow.collectAsState()
+    val activeSubtitle = subtitleFile.active(tick.positionMs, subtitleOffset) ?: return
+    val (subBg, subColor, subShadow) = remember(subtitleStylePreset) {
+        when (subtitleStylePreset) {
+            SubtitleStylePreset.OUTLINE -> Triple(
+                Color.Transparent,
+                Color.White,
+                Shadow(color = Color.Black.copy(alpha = 0.95f), offset = Offset(2.5f, 2.5f), blurRadius = 6f),
+            )
+            SubtitleStylePreset.CINEMA_GOLD -> Triple(
+                Color(0x66000000),
+                Color(0xFFF8DDA0),
+                Shadow(color = Color.Black.copy(alpha = 0.92f), offset = Offset(2f, 2f), blurRadius = 5f),
+            )
+            SubtitleStylePreset.BOX -> Triple(
+                Color(0xA6000000),
+                Color.White,
+                Shadow(color = Color.Black.copy(alpha = 0.7f), offset = Offset(1f, 1f), blurRadius = 2f),
+            )
+        }
+    }
+    Box(modifier.padding(start = 72.dp, end = 72.dp, bottom = subtitleBottom.dp)) {
+        Text(
+            activeSubtitle.text,
+            style = TextStyle(
+                color = subColor,
+                fontSize = subtitleSize.sp,
+                fontWeight = FontWeight.SemiBold,
+                shadow = subShadow,
+            ),
+            modifier = Modifier
+                .background(subBg, RoundedCornerShape(10.dp))
+                .padding(horizontal = 18.dp, vertical = 8.dp),
+        )
+    }
 }

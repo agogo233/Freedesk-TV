@@ -2,14 +2,19 @@ package com.freedesk.tv
 
 import android.util.Xml
 import org.xmlpull.v1.XmlPullParser
+import java.io.BufferedInputStream
 import java.io.ByteArrayInputStream
+import java.io.FilterInputStream
+import java.io.InputStream
 import java.time.LocalDateTime
 import java.time.ZoneOffset
 import java.util.zip.GZIPInputStream
 
+@androidx.compose.runtime.Immutable
 data class Programme(val channel: String, val title: String, val start: Long, val end: Long, val description: String = "") {
     fun current(now: Long) = start <= now && end > now
 }
+@androidx.compose.runtime.Immutable
 data class EpgGuide(val names: Map<String, Set<String>>, val programmes: Map<String, List<Programme>>) {
     fun matchingChannels(media: Media): List<String> {
         if (media.liveIdentityConflict) return emptyList()
@@ -80,64 +85,135 @@ object EpgParser {
         }
         return LocalDateTime.of(digits.take(4).toInt(), part(4, 1), part(6, 1), part(8, 0), part(10, 0), part(12, 0)).toInstant(zone).toEpochMilli()
     }
-    fun parse(bytes: ByteArray): EpgGuide {
+    /** 有界计数流：流式解压时严格防御 GZIP 炸弹，避免整块解压分配 24 MB 连续堆内存。 */
+    private class BoundedInputStream(source: InputStream, private val limit: Int) : FilterInputStream(source) {
+        private var seen = 0L
+        override fun read(): Int {
+            val b = super.read()
+            if (b != -1 && ++seen > limit) throw IllegalArgumentException("节目单解压超过 24 MB")
+            return b
+        }
+        override fun read(b: ByteArray, off: Int, len: Int): Int {
+            val n = super.read(b, off, len)
+            if (n > 0) {
+                seen += n
+                if (seen > limit) throw IllegalArgumentException("节目单解压超过 24 MB")
+            }
+            return n
+        }
+    }
+
+    fun parse(
+        bytes: ByteArray,
+        channelFilter: Set<String>? = null,
+        timeWindowMs: Pair<Long, Long>? = null,
+    ): EpgGuide {
         require(bytes.size <= MAX_BYTES) { "节目单下载超过 24 MB" }
-        val data = if (bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte())
-            GZIPInputStream(ByteArrayInputStream(bytes)).use { it.readBytesBounded(MAX_BYTES) } else bytes
-        // Disable DTD processing; check only the header prologue (<=64KB) instead of allocating a 48MB full String.
-        val prologueLen = minOf(data.size, 64 * 1024)
-        val prologue = String(data, 0, prologueLen, Charsets.UTF_8)
-        require(!customEntity.containsMatchIn(prologue)) { "节目单不允许自定义实体" }
-        val parser = Xml.newPullParser()
-        parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
-        parser.setInput(ByteArrayInputStream(data), null)
-        val names = linkedMapOf<String, MutableSet<String>>()
-        val rows = mutableListOf<Programme>()
-        var root = false
-        var channel = ""
-        var activeChannel = ""
-        var start = 0L
-        var end = 0L
-        var title = ""
-        var desc = ""
-        var valid = false
-        while (parser.eventType != XmlPullParser.END_DOCUMENT) {
-            if (parser.eventType == XmlPullParser.START_TAG) when {
-                parser.depth == 1 -> { require(parser.name == "tv") { "不是 XMLTV 节目单" }; root = true }
-                parser.depth == 2 && parser.name == "channel" -> {
-                    channel = parser.getAttributeValue(null, "id").orEmpty()
-                    require(channel.isNotBlank() && (channel in names || names.size < 20_000)) { "节目频道标识无效或超限" }
-                    if (channel !in names) names[channel] = linkedSetOf()
-                }
-                parser.depth == 3 && parser.name == "display-name" && channel.isNotBlank() -> names.getValue(channel).add(parser.nextText().trim())
-                parser.depth == 2 && parser.name == "programme" -> {
-                    activeChannel = parser.getAttributeValue(null, "channel").orEmpty()
-                    val from = parser.getAttributeValue(null, "start").orEmpty()
-                    val to = parser.getAttributeValue(null, "stop").orEmpty()
-                    valid = runCatching { start = timestamp(from); end = if (to.isBlank()) 0 else timestamp(to); end == 0L || end > start }.getOrDefault(false)
-                    title = ""; desc = ""
-                }
-                parser.depth == 3 && activeChannel.isNotBlank() && parser.name == "title" -> { val text = parser.nextText().trim(); if (title.isBlank()) title = text }
-                parser.depth == 3 && activeChannel.isNotBlank() && parser.name == "desc" -> { val text = parser.nextText().trim(); if (desc.isBlank()) desc = text.take(4000) }
-            }
-            if (parser.eventType == XmlPullParser.END_TAG && parser.depth == 2) when (parser.name) {
-                "channel" -> channel = ""
-                "programme" -> {
-                    require(rows.size < 100_000) { "节目数量超过 100000" }
-                    if (valid && activeChannel.isNotBlank() && title.isNotBlank()) rows += Programme(activeChannel, title.take(500), start, end, desc)
-                    activeChannel = ""; valid = false
-                }
-            }
-            parser.next()
+        val isGzip = bytes.size >= 2 && bytes[0] == 0x1f.toByte() && bytes[1] == 0x8b.toByte()
+        val rawStream: InputStream = if (isGzip) {
+            BoundedInputStream(GZIPInputStream(ByteArrayInputStream(bytes)), MAX_BYTES)
+        } else {
+            ByteArrayInputStream(bytes)
         }
-        require(root) { "节目单为空" }
-        val programmes = rows.distinct().groupBy { it.channel }.mapValues { (_, list) ->
-            val sorted = list.sortedBy { it.start }
-            sorted.mapIndexed { index, programme ->
-                val next = sorted.getOrNull(index + 1)?.start ?: 0
-                if (programme.end == 0L && next > programme.start) programme.copy(end = next) else programme
+        val buffered = BufferedInputStream(rawStream, 64 * 1024)
+        return buffered.use { stream ->
+            // Disable DTD processing; inspect only the header prologue (<=64KB) via mark/reset without allocating a 24MB buffer.
+            stream.mark(64 * 1024 + 16)
+            val prologueBuf = ByteArray(64 * 1024)
+            var prologueLen = 0
+            while (prologueLen < prologueBuf.size) {
+                val n = stream.read(prologueBuf, prologueLen, prologueBuf.size - prologueLen)
+                if (n <= 0) break
+                prologueLen += n
             }
+            val prologue = String(prologueBuf, 0, prologueLen, Charsets.UTF_8)
+            require(!customEntity.containsMatchIn(prologue)) { "节目单不允许自定义实体" }
+            stream.reset()
+
+            val parser = Xml.newPullParser()
+            parser.setFeature(XmlPullParser.FEATURE_PROCESS_DOCDECL, false)
+            parser.setInput(stream, null)
+            val names = linkedMapOf<String, MutableSet<String>>()
+            val internChannel = HashMap<String, String>(256)
+            fun internId(raw: String): String = internChannel.getOrPut(raw) { raw }
+            val matchedChannelIds = if (channelFilter != null) HashSet<String>(channelFilter.size * 2) else null
+            val winStart = timeWindowMs?.first ?: Long.MIN_VALUE
+            val winEnd = timeWindowMs?.second ?: Long.MAX_VALUE
+
+            val rows = mutableListOf<Programme>()
+            var root = false
+            var channel = ""
+            var activeChannel = ""
+            var start = 0L
+            var end = 0L
+            var title = ""
+            var desc = ""
+            var valid = false
+            while (parser.eventType != XmlPullParser.END_DOCUMENT) {
+                if (parser.eventType == XmlPullParser.START_TAG) when {
+                    parser.depth == 1 -> { require(parser.name == "tv") { "不是 XMLTV 节目单" }; root = true }
+                    parser.depth == 2 && parser.name == "channel" -> {
+                        val rawId = parser.getAttributeValue(null, "id").orEmpty()
+                        require(rawId.isNotBlank() && (rawId in names || names.size < 20_000)) { "节目频道标识无效或超限" }
+                        channel = internId(rawId)
+                        if (channel !in names) names[channel] = linkedSetOf()
+                        if (channelFilter != null && channel in channelFilter) matchedChannelIds!!.add(channel)
+                    }
+                    parser.depth == 3 && parser.name == "display-name" && channel.isNotBlank() -> {
+                        val display = parser.nextText().trim()
+                        names.getValue(channel).add(display)
+                        if (channelFilter != null && display in channelFilter) matchedChannelIds!!.add(channel)
+                    }
+                    parser.depth == 2 && parser.name == "programme" -> {
+                        val rawCh = parser.getAttributeValue(null, "channel").orEmpty()
+                        val channelAccepted = rawCh.isNotBlank() &&
+                            (channelFilter == null || rawCh in channelFilter || rawCh in matchedChannelIds!!)
+                        if (!channelAccepted) {
+                            activeChannel = ""
+                            valid = false
+                        } else {
+                            activeChannel = internId(rawCh)
+                            val from = parser.getAttributeValue(null, "start").orEmpty()
+                            val to = parser.getAttributeValue(null, "stop").orEmpty()
+                            valid = runCatching {
+                                start = timestamp(from)
+                                end = if (to.isBlank()) 0 else timestamp(to)
+                                val timeOk = end == 0L || end > start
+                                val inWindow = if (timeWindowMs == null) true
+                                else (end == 0L && start in winStart..winEnd) || (end > winStart && start < winEnd)
+                                timeOk && inWindow
+                            }.getOrDefault(false)
+                        }
+                        title = ""; desc = ""
+                    }
+                    parser.depth == 3 && valid && activeChannel.isNotBlank() && parser.name == "title" -> {
+                        val text = parser.nextText().trim(); if (title.isBlank()) title = text
+                    }
+                    parser.depth == 3 && valid && activeChannel.isNotBlank() && parser.name == "desc" -> {
+                        val text = parser.nextText().trim(); if (desc.isBlank()) desc = text.take(4000)
+                    }
+                }
+                if (parser.eventType == XmlPullParser.END_TAG && parser.depth == 2) when (parser.name) {
+                    "channel" -> channel = ""
+                    "programme" -> {
+                        require(rows.size < 100_000) { "节目数量超过 100000" }
+                        if (valid && activeChannel.isNotBlank() && title.isNotBlank()) {
+                            rows += Programme(activeChannel, title.take(500), start, end, desc)
+                        }
+                        activeChannel = ""; valid = false
+                    }
+                }
+                parser.next()
+            }
+            require(root) { "节目单为空" }
+            val programmes = rows.distinct().groupBy { it.channel }.mapValues { (_, list) ->
+                val sorted = list.sortedBy { it.start }
+                sorted.mapIndexed { index, programme ->
+                    val next = sorted.getOrNull(index + 1)?.start ?: 0
+                    if (programme.end == 0L && next > programme.start) programme.copy(end = next) else programme
+                }
+            }
+            EpgGuide(names, programmes)
         }
-        return EpgGuide(names, programmes)
     }
 }

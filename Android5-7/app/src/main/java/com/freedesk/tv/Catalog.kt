@@ -37,6 +37,7 @@ private val LIVE_LOGO_REGEX = Regex("tvg-logo=\"([^\"]*)\"")
 private val LIVE_TVG_ID_REGEX = Regex("tvg-id=\"([^\"]*)\"")
 private val LIVE_TVG_NAME_REGEX = Regex("tvg-name=\"([^\"]*)\"")
 
+@androidx.compose.runtime.Immutable
 data class Source(val id: String, val name: String, val url: String, val kind: Int,
                   val enabled: Boolean = true, val origin: String = "", val headers: Map<String, String> = emptyMap(),
                   val health: String = "L0 · 配置已识别", val checkedAt: Long = 0,
@@ -135,6 +136,7 @@ internal fun categoryGroup(name: String): String = when (val normalized = java.t
     "动漫", "动漫片", "动画", "动画片" -> "动漫"
     else -> normalized
 }
+@androidx.compose.runtime.Immutable
 data class Category(val id: String, val name: String, val parentId: String = "")
 
 internal fun categoryDescendants(categories: List<Category>, parent: String): List<Category> {
@@ -176,10 +178,15 @@ internal fun cmsCategoryTarget(categories: List<Category>, requested: String): S
     val parents = categories.map { it.parentId }.toSet()
     return categoryDescendants(categories, requested).firstOrNull { it.id !in parents }?.id ?: requested
 }
+@androidx.compose.runtime.Immutable
 data class CatalogFilterOption(val name: String, val value: String)
+@androidx.compose.runtime.Immutable
 data class CatalogFilter(val key: String, val name: String, val options: List<CatalogFilterOption>)
+@androidx.compose.runtime.Immutable
 data class Episode(val name: String, val url: String)
+@androidx.compose.runtime.Immutable
 data class PlayLine(val name: String, val episodes: List<Episode>)
+@androidx.compose.runtime.Immutable
 data class Media(val id: String, val sourceId: String, val remoteId: String, val title: String,
                  val poster: String = "", val summary: String = "", val remark: String = "",
                  val domain: String = "vod", val lines: List<PlayLine> = emptyList(), val tvgId: String = "", val tvgName: String = "", val locationPath: String = "",
@@ -299,6 +306,7 @@ internal fun resolvePagination(
     return ResolvedPagination(page = page, pageCount = page.coerceAtLeast(1), pageCountKnown = false)
 }
 
+@androidx.compose.runtime.Immutable
 data class CatalogPage(val categories: List<Category>, val media: List<Media>, val page: Int, val pageCount: Int, val epgUrl: String = "",
                        val sourceFilters: Map<String, List<CatalogFilter>> = emptyMap(), val filtersProvided: Boolean = false,
                        val categoriesProvided: Boolean = false, val notice: String = "",
@@ -320,10 +328,13 @@ internal fun aggregateSearchQuery(media: Media): String {
     }
     return ""
 }
+@androidx.compose.runtime.Immutable
 data class ImportResult(val sources: List<Source>, val warehouses: List<Pair<String, String>>, val warnings: List<String>,
                         val origin: String = "", val revisionDiff: List<String> = emptyList(), val configBase: String = origin,
                         val networkRules: NetworkRuleBundle = NetworkRuleBundle())
+@androidx.compose.runtime.Immutable
 data class History(val media: Media, val episode: String, val position: Long, val duration: Long, val updated: Long, val line: String = "")
+@androidx.compose.runtime.Immutable
 data class SearchSourceStatus(val sourceId: String, val name: String, val state: String = "pending", val count: Int = 0, val error: String = "")
 
 fun resumeSelection(media: Media, history: History?): Pair<Int, Int> {
@@ -437,7 +448,24 @@ object CatalogParser {
         return start.startsWith('<') && htmlTag.containsMatchIn(start)
     }
     fun httpUrl(value: String, base: String = ""): String {
-        val url = if (base.isBlank()) URI(value.trim()) else URI(base).resolve(value.trim())
+        val raw = value.trim()
+        val trimmedBase = base.trim()
+        require(raw.isNotEmpty() && '\\' !in raw && '\r' !in raw && '\n' !in raw && '\t' !in raw && '\\' !in trimmedBase) {
+            "HTTP / HTTPS 地址格式无效"
+        }
+        val url = try {
+            if (trimmedBase.isBlank()) URI(raw) else URI(trimmedBase).resolve(raw)
+        } catch (err: Exception) {
+            val syntaxError = err is java.net.URISyntaxException || err.cause is java.net.URISyntaxException
+            if (!syntaxError) throw err
+            // 仅对未百分比编码的中文路径或空格做 OkHttp 标准化回退，严禁反斜杠/控制字符，且保持仅 HTTP/HTTPS 与无内嵌凭证边界。
+            val parsed = if (trimmedBase.isBlank()) raw.toHttpUrlOrNull() else trimmedBase.toHttpUrlOrNull()?.resolve(raw)
+            require(parsed != null && parsed.scheme in listOf("http", "https") && parsed.username.isEmpty() && parsed.password.isEmpty() && '@' !in parsed.host) {
+                "仅支持不含内嵌凭证的 HTTP / HTTPS 地址"
+            }
+            require(parsed.host.isNotBlank()) { "HTTP / HTTPS 域名无效" }
+            return parsed.toString()
+        }
         require(url.scheme in listOf("http", "https") && !url.rawAuthority.isNullOrBlank() && '@' !in url.rawAuthority && url.userInfo == null) {
             "仅支持不含内嵌凭证的 HTTP / HTTPS 地址"
         }

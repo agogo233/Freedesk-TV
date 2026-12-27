@@ -56,7 +56,8 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
                              val restrictedDexProfile: String = "", val md5HintMismatch: Boolean = false,
                              val protectedDexProfile: String = "", val eggpDexProfile: String = "",
                              val hasInitClass: Boolean = false,
-                             val remoteProtectedBootstrap: Boolean = false) {
+                             val remoteProtectedBootstrap: Boolean = false,
+                             val requiresForegroundPopup: Boolean = false) {
     val unpackagedNativeLoading get() = nativeLoading && nativeLibraries.isEmpty()
     val plainExecutable get() = profile == Profile.DEX && siteClassFound && nativeAbis.isEmpty() && !protectedPayload && !codeLoading && !dexLoading && !nativeLoading && !processExecution
     val jsExecutable get() = profile == Profile.JS && jsForbiddenReferences.isEmpty()
@@ -100,7 +101,8 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
         protectedPayload && nativeLibraries.isEmpty() -> "包含保护载荷但缺少对应原生解密库"
         else -> "运行包引用未获审核的宿主能力"
     }
-    val summary get() = (if (md5HintMismatch) "配置MD5缓存提示未命中；以实际SHA-256审核，不自动信任。" else "") + when (profile) {
+    val summary get() = (if (md5HintMismatch) "配置MD5缓存提示未命中；以实际SHA-256审核，不自动信任。" else "") +
+        (if (requiresForegroundPopup) "【兼容提醒】该第三方运行包内置前台广告弹窗门控（WuyiNative），依赖宿主主进程前台窗口弹窗，与本软件独立后台进程隔离不兼容，可能导致无法解密或播放异常。" else "") + when (profile) {
         Profile.JS -> when {
             jsForbiddenReferences.isNotEmpty() -> "JS 档案引用了禁用宿主能力（${jsForbiddenReferences.take(3).joinToString("、")}）；不能批准执行"
             else -> "JS 档案已按 UTF-8 解析；引用宿主 API：${hostApiReferences.sorted().joinToString("、").ifBlank { "无" }}；尚未执行"
@@ -139,6 +141,7 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
 /** Structural inspection only. No classes, static initializers or native libraries are loaded. */
 object RuntimePackage {
     const val MAX_BYTES = 32 * 1024 * 1024
+    const val MAX_ENTRY_BYTES = 24 * 1024 * 1024
     private fun hash(bytes: ByteArray, algorithm: String) = MessageDigest.getInstance(algorithm)
         .digest(bytes).joinToString("") { "%02x".format(it) }
 
@@ -180,6 +183,7 @@ object RuntimePackage {
         val nativeLoading: Boolean,
         val processExecution: Boolean,
         val remoteProtectedBootstrap: Boolean = false,
+        val requiresForegroundPopup: Boolean = false,
     ) {
         val hasInitClass: Boolean get() = "com.github.catvod.spider.Init" in classes
         fun toInspection(reference: RuntimeReference): RuntimeInspection {
@@ -209,6 +213,7 @@ object RuntimePackage {
                 eggpDexProfile = EggpDexProfile.identify(sha256, reference.className),
                 hasInitClass = hasInitClass,
                 remoteProtectedBootstrap = remoteProtectedBootstrap,
+                requiresForegroundPopup = requiresForegroundPopup,
             )
         }
     }
@@ -230,6 +235,7 @@ object RuntimePackage {
                 codeLoading = dex.codeLoading, dexLoading = dex.dexLoading,
                 nativeLoading = dex.nativeLoading, processExecution = dex.processExecution,
                 remoteProtectedBootstrap = dex.dexLoaderTypeRef,
+                requiresForegroundPopup = dex.requiresForegroundPopup,
             )
         }
         require(payload[0] == 0x50.toByte() && payload[1] == 0x4b.toByte()) { "响应不是 Android DEX／DEX JAR，可能返回网页或错误内容" }
@@ -247,12 +253,13 @@ object RuntimePackage {
         var nativeLoading = false
         var dexLoaderTypeRef = false
         var hasBootstrapAsset = false
+        var requiresForegroundPopup = false
         ZipInputStream(ByteArrayInputStream(payload)).use { zip ->
             while (true) {
                 val entry = zip.nextEntry ?: break
                 require(names.size < 4096 && names.add(entry.name)) { "运行包条目过多或存在重名条目" }
                 require(!entry.name.startsWith('/') && '\\' !in entry.name && entry.name.split('/').none { it == ".." } && ':' !in entry.name) { "运行包条目路径无效" }
-                val data = zip.readBytesBounded(minOf(16 * 1024 * 1024, 64 * 1024 * 1024 - expanded))
+                val data = zip.readBytesBounded(minOf(MAX_ENTRY_BYTES, 64 * 1024 * 1024 - expanded))
                 expanded += data.size
                 when {
                     entry.name.matches(Regex("classes(?:[2-9]|[1-9][0-9]+)?\\.dex")) -> {
@@ -261,6 +268,7 @@ object RuntimePackage {
                         dexLoading = dexLoading || dex.dexLoading; nativeLoading = nativeLoading || dex.nativeLoading
                         processExecution = processExecution || dex.processExecution
                         dexLoaderTypeRef = dexLoaderTypeRef || dex.dexLoaderTypeRef
+                        requiresForegroundPopup = requiresForegroundPopup || dex.requiresForegroundPopup
                         dexCount++
                     }
                     entry.name.endsWith(".so") -> {
@@ -293,6 +301,7 @@ object RuntimePackage {
             codeLoading = codeLoading, dexLoading = dexLoading,
             nativeLoading = nativeLoading, processExecution = processExecution,
             remoteProtectedBootstrap = dexLoaderTypeRef || hasBootstrapAsset,
+            requiresForegroundPopup = requiresForegroundPopup,
         )
     }
 
@@ -318,6 +327,7 @@ object RuntimePackage {
         val nativeLoading: Boolean,
         val processExecution: Boolean,
         val dexLoaderTypeRef: Boolean = false,
+        val requiresForegroundPopup: Boolean = false,
     ) {
         val codeLoading get() = dexLoading || nativeLoading
     }
@@ -365,8 +375,10 @@ object RuntimePackage {
         var nativeLoading = false
         var processExecution = false
         var dexLoaderTypeRef = false
+        var hasWuyiPopupGate = false
         val loaders = setOf("Ldalvik/system/DexClassLoader;", "Ldalvik/system/PathClassLoader;", "Ldalvik/system/InMemoryDexClassLoader;", "Ldalvik/system/BaseDexClassLoader;")
         val secondaryDexTypes = setOf("Ldalvik/system/DexClassLoader;", "Ldalvik/system/InMemoryDexClassLoader;")
+        val wuyiPopupMethods = setOf("popupRequire", "popupViolation", "popupArm", "popupCheck")
         for (index in 0 until types) {
             if (typeValue(index) in secondaryDexTypes) {
                 dexLoaderTypeRef = true
@@ -382,8 +394,11 @@ object RuntimePackage {
                 owner == "Ldalvik/system/DexFile;" && (method == "loadDex" || method == "loadClass")
             nativeLoading = nativeLoading || owner in nativeLoaders && (method == "load" || method == "loadLibrary")
             processExecution = processExecution || owner == "Ljava/lang/Runtime;" && method == "exec" || owner == "Ljava/lang/ProcessBuilder;" && (method == "<init>" || method == "start")
+            if (owner == "Lcom/github/catvod/utils/WuyiNative;" && method in wuyiPopupMethods) {
+                hasWuyiPopupGate = true
+            }
         }
-        return DexSymbols(classes, dexLoading, nativeLoading, processExecution, dexLoaderTypeRef)
+        return DexSymbols(classes, dexLoading, nativeLoading, processExecution, dexLoaderTypeRef, hasWuyiPopupGate)
     }
 }
 

@@ -28,22 +28,84 @@ private fun channelsLabel(value: Int) = if (value > 0) "$value 声道" else "声
 private fun codecLabel(format: Format) = format.codecs?.takeIf(String::isNotBlank)
     ?: format.sampleMimeType?.takeIf(String::isNotBlank) ?: "格式未知"
 
+internal fun formatVideoBadge(
+    width: Int,
+    height: Int,
+    mimeType: String?,
+    codecs: String?,
+    isPq: Boolean,
+    isHlg: Boolean,
+    activeTransform: VideoColorTransform = VideoColorTransform.NONE,
+    dvState: DvPlaybackRuntimeState? = null,
+): String {
+    if (width <= 0 || height <= 0) return ""
+    val dvProfile = parseDolbyVisionProfile(mimeType, codecs)
+    val p7Active = dvState?.isP7Detected == true
+    val layerTag = dvState?.layerType?.label?.takeIf { it.isNotBlank() } ?: "P7"
+    val range = when {
+        activeTransform != VideoColorTransform.NONE -> {
+            val l1Suffix = if (dvState?.dynamicL1Active == true) "(动态L1)" else ""
+            when {
+                p7Active -> " · DV $layerTag→SDR$l1Suffix"
+                activeTransform == VideoColorTransform.DV_PROFILE5_TO_SDR && l1Suffix.isNotEmpty() -> " · DV5→SDR$l1Suffix"
+                else -> " · ${activeTransform.badgeLabel}"
+            }
+        }
+        p7Active && dvState.activeRoute == DolbyVisionP7Route.CONVERT_P7_TO_P81 -> " · DV $layerTag→P8.1"
+        p7Active && dvState.activeRoute == DolbyVisionP7Route.PASSTHROUGH_P7 -> " · DV $layerTag 原生"
+        p7Active && dvState.activeRoute == DolbyVisionP7Route.STRIP_TO_HDR10_BL -> " · HDR10 ($layerTag 基础层)"
+        dvProfile != null -> " · 杜比视界"
+        isPq -> " · HDR10"
+        isHlg -> " · HLG"
+        else -> ""
+    }
+    return "${width}×${height}$range"
+}
+
 internal fun currentVideoBadge(
     width: Int,
     height: Int,
     format: Format?,
     activeTransform: VideoColorTransform = VideoColorTransform.NONE,
-): String {
-    if (width <= 0 || height <= 0) return ""
-    val dvProfile = parseDolbyVisionProfile(format?.sampleMimeType, format?.codecs)
-    val range = when {
-        activeTransform != VideoColorTransform.NONE -> " · ${activeTransform.badgeLabel}"
-        dvProfile != null -> " · 杜比视界"
-        format?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084 -> " · HDR10"
-        format?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG -> " · HLG"
-        else -> ""
+    dvState: DvPlaybackRuntimeState? = null,
+): String = formatVideoBadge(
+    width = width,
+    height = height,
+    mimeType = format?.sampleMimeType,
+    codecs = format?.codecs,
+    isPq = format?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_ST2084,
+    isHlg = format?.colorInfo?.colorTransfer == C.COLOR_TRANSFER_HLG,
+    activeTransform = activeTransform,
+    dvState = dvState,
+)
+
+/** 构造播放器「播放信息」面板中的杜比视界能力与双层管线诊断行（纯函数可单测）。 */
+internal fun dolbyVisionDiagnosticLines(
+    caps: DolbyVisionDeviceCaps,
+    dvState: DvPlaybackRuntimeState,
+    engineVersion: String,
+): List<String> {
+    val lines = mutableListOf<String>()
+    lines += "杜比视界能力 · ${caps.summaryLabel()} · RPU引擎 $engineVersion"
+    if (dvState.isP7Detected || dvState.sourceProfile > 0 || dvState.dynamicL1Active) {
+        val srcDesc = buildString {
+            when {
+                dvState.layerType != DolbyVisionLayerType.UNKNOWN -> append("DV ${dvState.layerType.label}")
+                dvState.sourceProfile > 0 -> append("DV P${dvState.sourceProfile}")
+                else -> append("HDR/DV")
+            }
+            if (dvState.isDualTrackTs) append(" 蓝光双轨")
+            if (dvState.hasCm40) append(" CM4")
+        }
+        val routeDesc = dvState.activeRoute?.displayLabel ?: if (dvState.dynamicL1Active) "动态 L1 映射" else "直通"
+        val details = buildList {
+            if (dvState.convertedFrames > 0L) add("已转 ${dvState.convertedFrames} 帧")
+            if (dvState.latestL1MaxNits > 0f) add("L1峰值 ${dvState.latestL1MaxNits.toInt()} nits")
+            if (dvState.circuitBroken) add("已触发安全熔断")
+        }.joinToString(" · ")
+        lines += "双层杜比管线 · $srcDesc → $routeDesc${if (details.isNotBlank()) " · $details" else ""}"
     }
-    return "${width}×${height}$range"
+    return lines
 }
 
 internal fun declaredVideoInfo(format: Format?): String = if (format == null) "所选视频轨道声明 · 未报告单一格式" else

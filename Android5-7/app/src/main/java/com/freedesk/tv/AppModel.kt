@@ -9,13 +9,111 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 private const val HOME_HISTORY_PREVIEW_DELAY_MS = 150L
 
+/** Compose 强稳定列表快照包装：防止 List 参数导致 MediaGrid 等重组件失去 Skippable 能力。 */
+@androidx.compose.runtime.Immutable
+data class StableList<T>(val items: List<T> = emptyList()) : List<T> by items
+
+@androidx.compose.runtime.Immutable
+data class NavigationUiState(
+    val page: String = "首页",
+    val detail: Media? = null,
+    val activeRepository: String? = null,
+    val enabledRepositories: Set<String>? = null,
+    val repositories: List<LibraryStore.RepositoryChoice> = emptyList(),
+    val sources: List<Source> = emptyList(),
+)
+
+@androidx.compose.runtime.Immutable
+data class CatalogUiState(
+    val selectedSource: String = "",
+    val selectedSourceDigest: String = "",
+    val categories: List<Category> = emptyList(),
+    val category: String = "",
+    val items: List<Media> = emptyList(),
+    val sourceFilters: Map<String, List<CatalogFilter>> = emptyMap(),
+    val selectedFilters: Map<String, String> = emptyMap(),
+    val catalogColumns: Int = 4,
+    val catalogNextPage: Int = 1,
+    val catalogHasMore: Boolean = false,
+    val catalogLoadingMore: Boolean = false,
+    val catalogRestoring: Boolean = false,
+    val catalogAppendError: String = "",
+    val catalogRoute: String = "",
+    val catalogAnchor: String = "",
+    val catalogAnchorIndex: Int = -1,
+    val catalogAnchorSource: String = "",
+    val catalogAnchorGroupIndex: Int = -1,
+    val pageNumber: Int = 1,
+    val pageCount: Int = 1,
+    val pageCountKnown: Boolean = true,
+    val catalogPaginated: Boolean = true,
+)
+
+@androidx.compose.runtime.Immutable
+data class PersonalUiState(
+    val favorites: List<Media> = emptyList(),
+    val history: List<History> = emptyList(),
+    val music: List<Media> = emptyList(),
+    val searches: List<String> = emptyList(),
+    val searchText: String = "",
+    val searchStatuses: List<SearchSourceStatus> = emptyList(),
+)
+
+@androidx.compose.runtime.Immutable
+data class LiveUiState(
+    val epg: EpgGuide? = null,
+    val epgUrl: String = "",
+    val epgMessage: String = "未配置节目单",
+    val epgFetchedAt: Long = 0L,
+    val epgLastAttempt: Long = 0L,
+    val epgRefreshing: Boolean = false,
+    val liveAnchor: String = "",
+    val reminderNavigation: Int = 0,
+)
+
+@androidx.compose.runtime.Immutable
+data class OverlayDialogState(
+    val importPreview: ImportResult? = null,
+    val importReturnTarget: String = "",
+    val importHasParent: Boolean = false,
+    val importChain: List<String> = emptyList(),
+    val repositoryDeletion: LibraryStore.RepositoryDeletion? = null,
+    val revisionHistory: LibraryStore.RevisionHistory? = null,
+    val revisionRestore: LibraryStore.RevisionRestore? = null,
+    val runtimePreview: Pair<String, RuntimeInspection>? = null,
+    val runtimeBatchPreflight: RuntimeBatchPreflightState? = null,
+    val migrationPreview: MigrationPreview? = null,
+    val migrationUndoPreview: MigrationUndoPreview? = null,
+    val panConfigPrompt: PanConfigRequest? = null,
+    val actionQrDialog: Pair<String, String>? = null,
+)
+
+@androidx.compose.runtime.Immutable
+data class ChromeStatusState(
+    val busy: Boolean = false,
+    val message: String = "",
+    val sourceBatch: SourceBatchProgress? = null,
+    val batchUndoCount: Int = 0,
+    val sourceBatchHistoryPhase: SourceBatchHistoryPhase = SourceBatchHistoryPhase.READY,
+    val migrationUndoAvailable: Boolean = false,
+    val updateProgress: Int = -1,
+    val updateReady: Pair<String, String>? = null,
+    val updateOffer: UpdateOffer? = null,
+)
+
+@androidx.compose.runtime.Immutable
 data class AppState(
     val page: String = "首页", val sources: List<Source> = emptyList(), val selectedSource: String = "",
     val activeRepository: String? = null,
@@ -59,6 +157,7 @@ data class AppState(
     }
 }
 
+@androidx.compose.runtime.Immutable
 data class RuntimeBatchGroup(
     val key: String,
     val packageUrl: String,
@@ -79,6 +178,7 @@ data class RuntimeBatchGroup(
     }
 }
 
+@androidx.compose.runtime.Immutable
 data class RuntimeBatchPreflightState(
     val running: Boolean = false,
     val totalPackages: Int = 0,
@@ -113,12 +213,12 @@ class AppModel internal constructor(application: Application, private val store:
     private val vodPreferences: android.content.SharedPreferences = application.getSharedPreferences("vod-page", android.content.Context.MODE_PRIVATE)) : AndroidViewModel(application) {
     constructor(application: Application) : this(application, (application as FreedeskApplication).library,
         application.getSharedPreferences("repository-scope", android.content.Context.MODE_PRIVATE))
-    private val repository = CatalogRepository(application)
+    private val repository by lazy(LazyThreadSafetyMode.PUBLICATION) { CatalogRepository(application) }
     private val catalogPageCache = CatalogPageCache()
     private val runtimeSessionCache = RuntimeCatalogSessionCache()
     private val detailSessionCache = VodDetailSessionCache()
-    private val catalogDiskCache = VodCatalogDiskCache(java.io.File(application.cacheDir, "vod-catalog-swr-v1"))
-    private val runtimeDiskCache = RuntimeCatalogDiskCache(java.io.File(application.cacheDir, "runtime-catalog-swr-v1"))
+    private val catalogDiskCache by lazy(LazyThreadSafetyMode.PUBLICATION) { VodCatalogDiskCache(java.io.File(application.cacheDir, "vod-catalog-swr-v1")) }
+    private val runtimeDiskCache by lazy(LazyThreadSafetyMode.PUBLICATION) { RuntimeCatalogDiskCache(java.io.File(application.cacheDir, "runtime-catalog-swr-v1")) }
     private val initialRepository = repositoryPreferences.getString("origin", null)
     private val initialEnabledRepositories = repositoryPreferences.getStringSet("enabled_origins", null)?.toSet()
         ?: listOfNotNull(initialRepository).toSet()
@@ -143,9 +243,58 @@ class AppModel internal constructor(application: Application, private val store:
             importReturnTarget = parent.entryUrl, importHasParent = importParents.isNotEmpty(), message = "") }
     }
     private var pendingMigration: String? = null
-    private val epgCache = (application as FreedeskApplication).epgCache
+    private val epgCache by lazy(LazyThreadSafetyMode.PUBLICATION) { (application as FreedeskApplication).epgCache }
     private val mutable = MutableStateFlow(AppState(activeRepository = initialRepository, enabledRepositories = initialEnabledRepositories))
     val state = mutable.asStateFlow()
+
+    /** 6 域不可变派生 StateFlow：保持内部单一原子更新源零状态撕裂，同时为按域订阅页面提供 distinctUntilChanged 重组隔离。 */
+    val navigationState: StateFlow<NavigationUiState> by lazy {
+        state.map {
+            NavigationUiState(it.page, it.detail, it.activeRepository, it.enabledRepositories, it.repositories, it.sources)
+        }.distinctUntilChanged().stateIn(
+            viewModelScope, SharingStarted.Eagerly,
+            mutable.value.let { NavigationUiState(it.page, it.detail, it.activeRepository, it.enabledRepositories, it.repositories, it.sources) },
+        )
+    }
+    val catalogState: StateFlow<CatalogUiState> by lazy {
+        state.map {
+            CatalogUiState(
+                it.selectedSource, it.selectedSourceDigest, it.categories, it.category, it.items,
+                it.sourceFilters, it.selectedFilters, it.catalogColumns, it.catalogNextPage,
+                it.catalogHasMore, it.catalogLoadingMore, it.catalogRestoring, it.catalogAppendError,
+                it.catalogRoute, it.catalogAnchor, it.catalogAnchorIndex, it.catalogAnchorSource,
+                it.catalogAnchorGroupIndex, it.pageNumber, it.pageCount, it.pageCountKnown, it.catalogPaginated,
+            )
+        }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, CatalogUiState())
+    }
+    val personalState: StateFlow<PersonalUiState> by lazy {
+        state.map {
+            PersonalUiState(it.favorites, it.history, it.music, it.searches, it.searchText, it.searchStatuses)
+        }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, PersonalUiState())
+    }
+    val liveState: StateFlow<LiveUiState> by lazy {
+        state.map {
+            LiveUiState(it.epg, it.epgUrl, it.epgMessage, it.epgFetchedAt, it.epgLastAttempt, it.epgRefreshing, it.liveAnchor, it.reminderNavigation)
+        }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, LiveUiState())
+    }
+    val overlayState: StateFlow<OverlayDialogState> by lazy {
+        state.map {
+            OverlayDialogState(
+                it.importPreview, it.importReturnTarget, it.importHasParent, it.importChain,
+                it.repositoryDeletion, it.revisionHistory, it.revisionRestore, it.runtimePreview,
+                it.runtimeBatchPreflight, it.migrationPreview, it.migrationUndoPreview,
+                it.panConfigPrompt, it.actionQrDialog,
+            )
+        }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, OverlayDialogState())
+    }
+    val chromeState: StateFlow<ChromeStatusState> by lazy {
+        state.map {
+            ChromeStatusState(
+                it.busy, it.message, it.sourceBatch, it.batchUndoCount, it.sourceBatchHistoryPhase,
+                it.migrationUndoAvailable, it.updateProgress, it.updateReady, it.updateOffer,
+            )
+        }.distinctUntilChanged().stateIn(viewModelScope, SharingStarted.Eagerly, ChromeStatusState())
+    }
     private var request: Job? = null
     private var detailJob: Job? = null
     private var detailGeneration = 0L
@@ -213,11 +362,14 @@ class AppModel internal constructor(application: Application, private val store:
         }
     }
     init {
-        ParserHealthMemory.attachStore(java.io.File(application.cacheDir, "parser-health-v1.json"))
         refreshSources()
         refreshPersonal()
         viewModelScope.launch { restorePlaybackRoute() }
-        viewModelScope.launch(Dispatchers.IO) { runCatching { (application as FreedeskApplication).reminders.restore() } }
+        // 延迟恢复预约与预热动态源，避免冷启动首帧期间抢占 SQLite 锁与 ARMv7 CPU。
+        viewModelScope.launch(Dispatchers.IO) {
+            delay(700L)
+            runCatching { (application as FreedeskApplication).reminders.restore() }
+        }
         // 首页首帧稳定后延迟 1000ms 后台静默预热 :sources 进程及当前仓共用保护壳（避免首次切入 4K 子源冷启卡顿）
         viewModelScope.launch {
             delay(1_000L)
@@ -444,7 +596,7 @@ class AppModel internal constructor(application: Application, private val store:
             category = "", items = emptyList(), detail = null, sourceFilters = emptyMap(), selectedFilters = emptyMap(),
             catalogAnchor = "", catalogAnchorIndex = -1, catalogAnchorSource = "", catalogAnchorGroupIndex = -1,
             searchStatuses = emptyList(), pageNumber = 1, pageCount = 1, pageCountKnown = true, catalogPaginated = true, epg = null, epgUrl = "", epgMessage = "未配置节目单",
-            epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "", revisionHistory = null, revisionRestore = null, repositoryDeletion = null, message = "已切换内容仓库，旧仓收藏与历史保留") }
+            epgFetchedAt = 0, epgLastAttempt = 0, liveAnchor = "", revisionHistory = null, revisionRestore = null, repositoryDeletion = null, message = "") }
         if (directory) openSavedRepository()
     }
     fun toggleRepository(origin: String) {
@@ -465,12 +617,11 @@ class AppModel internal constructor(application: Application, private val store:
                     category = "", items = emptyList(), detail = null, sourceFilters = emptyMap(), selectedFilters = emptyMap(),
                     searchStatuses = emptyList(), catalogAnchor = "", catalogAnchorIndex = -1, catalogAnchorSource = "", catalogAnchorGroupIndex = -1,
                     pageNumber = 1, pageCount = 1, pageCountKnown = true, catalogPaginated = true, epg = null, epgUrl = "", epgMessage = "未配置节目单", epgFetchedAt = 0,
-                    epgLastAttempt = 0, liveAnchor = "", message = "已停用此仓库，旧仓结果已清除；需要时可重新启用") }
+                    epgLastAttempt = 0, liveAnchor = "", message = "") }
                 return
             }
         }
-        mutable.update { it.copy(enabledRepositories = enabled,
-            message = if (wasEnabled) "已停用当前仓库；更新与修订入口仍保留" else "已启用仓库；其来源已加入影视、直播和搜索范围") }
+        mutable.update { it.copy(enabledRepositories = enabled, message = "") }
     }
     fun toggleActiveRepository() {
         val origin = mutable.value.activeRepository ?: return message("请先选择仓库")
@@ -794,15 +945,9 @@ class AppModel internal constructor(application: Application, private val store:
                     if (source.kind == -1 && result.epgUrl.isNotBlank()) {
                         viewModelScope.launch { runCatching { loadEpg(result.epgUrl, token) } }
                     }
-                    // 不再弹出「配置分类名称未匹配…」等非致命目录 notice 浮窗，避免每切一个子源都弹提示干扰操作。
-                    if (removedCategory) message("原分类已不可用，已回到来源首页")
-                    if (refresh && source.kind == -1) {
-                        val local = source.origin.startsWith("file://", true) || source.origin.startsWith("content://", true)
-                        message(
-                            if (result.media.isEmpty()) "重新抓取完成，未取到频道；请确认直播源地址仍有效"
-                            else if (local) "已重新读取本地文件，${result.media.size} 个频道"
-                            else "已重新抓取 ${result.media.size} 个频道（地址与令牌以本次为准）"
-                        )
+                    // 不再弹出非致命目录切换/常规刷新成功浮窗；仅直播刷新返回空频道时给出明确异常提示。
+                    if (refresh && source.kind == -1 && result.media.isEmpty()) {
+                        message("重新抓取完成，未取到频道；请确认直播源地址仍有效")
                     }
                     if (generation == token) recordHealth(source, if (result.media.isEmpty()) "L0 · 接口返回空目录" else "L1 · 目录可读取；播放需另验")
                 }
@@ -870,7 +1015,9 @@ class AppModel internal constructor(application: Application, private val store:
         browse(source, current.category, filters = filters)
     }
     private suspend fun loadEpg(url: String, token: Long, force: Boolean = false) {
-        val cached = withContext(Dispatchers.IO) { epgCache.read(url) }
+        val windowNow = System.currentTimeMillis()
+        val epgWindow = (windowNow - 48L * 3_600_000L) to (windowNow + 72L * 3_600_000L)
+        val cached = withContext(Dispatchers.IO) { epgCache.read(url, windowNow, epgWindow) }
         fun label(time: Long) = java.time.format.DateTimeFormatter.ofPattern("MM-dd HH:mm").withZone(java.time.ZoneId.systemDefault()).format(java.time.Instant.ofEpochMilli(time))
         if (generation != token) return
         val now = System.currentTimeMillis()
@@ -880,7 +1027,7 @@ class AppModel internal constructor(application: Application, private val store:
         if (!force && cached != null && EpgCache.fresh(cached.fetchedAt, System.currentTimeMillis())) return
         mutable.update { it.copy(epgRefreshing = true, epgLastAttempt = System.currentTimeMillis(), epgMessage = if (it.epg == null) "正在读取节目单…" else "更新节目单中 · 保留已有节目") }
         try {
-            val parsed = repository.fetchEpg(url)
+            val parsed = repository.fetchEpg(url, epgWindow)
             val fetchedAt = System.currentTimeMillis()
             val saved = withContext(Dispatchers.IO) { runCatching { epgCache.write(url, parsed, fetchedAt) }.isSuccess }
             if (generation == token) mutable.update { it.copy(epg = parsed.guide, epgFetchedAt = fetchedAt,
@@ -977,7 +1124,7 @@ class AppModel internal constructor(application: Application, private val store:
                             it.copy(actionQrDialog = media.title to outcome.configUrl)
                         }
                         outcome.message.isNotBlank() -> message(outcome.message)
-                        else -> message("已执行「${media.title}」")
+                        else -> message("")
                     }
                 }
                 return
@@ -1067,7 +1214,7 @@ class AppModel internal constructor(application: Application, private val store:
     fun cancelSearch() {
         cancel()
         mutable.update { it.copy(searchStatuses = it.searchStatuses.map { row -> if (row.state == "pending") row.copy(state = "cancelled") else row },
-            message = "已取消搜索，保留已返回的 ${it.items.size} 项结果") }
+            message = "") }
     }
     fun searchMediaAcrossSources(query: String, preferredOrigin: String = "", completionPrefix: String = "") {
         val trimmed = query.trim()
@@ -1124,8 +1271,14 @@ class AppModel internal constructor(application: Application, private val store:
                 } }.joinAll()
             }
             if (generation == token) {
-                val summary = "搜索完成：${mutable.value.items.size} 项（${concurrency} 线程），${failed.get()} 个来源失败"
-                message(if (completionPrefix.isNotBlank()) "$completionPrefix · $summary" else summary)
+                val itemCount = mutable.value.items.size
+                val failedCount = failed.get()
+                if (itemCount == 0 && failedCount > 0) {
+                    val summary = "未找到匹配结果（$failedCount 个来源请求失败）"
+                    message(if (completionPrefix.isNotBlank()) "$completionPrefix · $summary" else summary)
+                } else if (completionPrefix.isNotBlank()) {
+                    message(completionPrefix)
+                }
             }
             refreshPersonal()
         }
@@ -1294,7 +1447,7 @@ class AppModel internal constructor(application: Application, private val store:
                     current.copy(runtimeSha256 = inspection.sha256, runtimeConfigDigest = current.configDigest, runtimeApprovedAt = System.currentTimeMillis())
                 } ?: error("站点已移除")
             }
-            clearRuntimePreview(); refresh(); message("已批准当前配置与档案摘要；目录和播放兼容需继续核查")
+            clearRuntimePreview(); refresh()
         }
         runtimeRequest = request
     }
@@ -1584,13 +1737,12 @@ class AppModel internal constructor(application: Application, private val store:
                 if (autoApproveCompatible && !cancelled) {
                     val readyCount = autoApprovedCount.get() + alreadyApprovedTotal.get()
                     val badCount = incompatibleTotal.get()
-                    message(
-                        when {
-                            readyCount > 0 && badCount == 0 -> "已自动完成运行包预检并启用 $readyCount 个动态源，立即可用"
-                            readyCount > 0 && badCount > 0 -> "已自动启用 $readyCount 个兼容动态源，另有 $badCount 个不兼容（可在来源页查看）"
-                            else -> "自动预检完成，但 $badCount 个动态源未通过兼容检查（可在来源页查看原因）"
-                        },
-                    )
+                    if (badCount > 0) {
+                        message(
+                            if (readyCount > 0) "已启用 $readyCount 个兼容动态源，另有 $badCount 个不兼容（可在来源页查看）"
+                            else "自动预检完成，但 $badCount 个动态源未通过兼容检查（可在来源页查看原因）",
+                        )
+                    }
                 }
             }
         }
@@ -1632,7 +1784,6 @@ class AppModel internal constructor(application: Application, private val store:
                 }
                 state.copy(runtimeBatchPreflight = cur.copy(groups = updatedGroups))
             }
-            message("已批量批准「${group.displayName}」下 $count 个子源（绑定 SHA-256）")
         }
     }
     fun approveAllCompatibleRuntimeGroups() {
@@ -1662,7 +1813,6 @@ class AppModel internal constructor(application: Application, private val store:
                 }
                 state.copy(runtimeBatchPreflight = cur.copy(groups = updatedGroups, showDialog = false))
             }
-            message("已一键批量批准 $totalApproved 个兼容动态源（按各包 SHA-256 绑定）")
         }
     }
     fun revokeRuntime(source: Source) { viewModelScope.launch {
@@ -1672,7 +1822,7 @@ class AppModel internal constructor(application: Application, private val store:
         }
         runtimeSessionCache.clear(); detailSessionCache.clear()
         (getApplication<Application>() as FreedeskApplication).sourceRuntime.reset()
-        refresh(); message("已撤销运行包执行批准")
+        refresh()
     } }
     fun toggleWebParse(source: Source) { viewModelScope.launch {
         val enabled = !source.webParseApproved
@@ -1687,7 +1837,7 @@ class AppModel internal constructor(application: Application, private val store:
             withContext(Dispatchers.IO) { WebSessions.clear(getApplication(), source.id) }
             (getApplication<Application>() as FreedeskApplication).sourceRuntime.reset()
         }
-        refresh(); message(if (enabled) "已启用网页嗅探；需要登录的站点可在来源页进行网页登录" else "已停用网页嗅探并清除该来源登录态")
+        refresh()
     } }
     private suspend fun recordHealth(source: Source, health: String) {
         val updated = withContext(Dispatchers.IO) { store.updateSourceHealth(source, health) } ?: return
@@ -1742,16 +1892,16 @@ class AppModel internal constructor(application: Application, private val store:
             val undoCount = withContext(Dispatchers.IO) { store.sourceBatchUndo().size }
             mutable.update { it.copy(batchUndoCount = undoCount) }
             if (changed.any { it.runtimeApproved }) (getApplication<Application>() as FreedeskApplication).sourceRuntime.reset()
-            refresh(); message("已停用 ${changed.size} 个明确不兼容源；待批准、网络失败、空目录和已变化条目未停用")
+            refresh()
         }
     }
     fun undoBatchDisable() {
         if (mutable.value.sourceBatchHistoryPhase != SourceBatchHistoryPhase.READY ||
             batchMutationJob?.isActive == true || mutable.value.sourceBatch?.running == true) return
         batchMutationJob = viewModelScope.launch {
-        val restored = withContext(Dispatchers.IO) { store.setSourcesEnabled(store.sourceBatchUndo(), true).also { store.clearBatchUndo() } }
+        withContext(Dispatchers.IO) { store.setSourcesEnabled(store.sourceBatchUndo(), true).also { store.clearBatchUndo() } }
         mutable.update { it.copy(batchUndoCount = 0) }
-        refresh(); message("已恢复 ${restored.size} 个来源；之后被修改或移除的条目保留现状")
+        refresh()
     } }
     fun checkSource(source: Source) = runRequest {
         try {
@@ -1832,12 +1982,11 @@ class AppModel internal constructor(application: Application, private val store:
                 }
             }
             clearImportContext()
-            val baseSummary = "已保存 ${preview.sources.size} 个来源、${preview.warehouses.size} 个子仓引用并切换到此仓 · 修订 ${committed!!.revision}${if (committed!!.removed > 0) " · 移除 ${committed!!.removed} 个站点，收藏历史保留" else ""}"
             mutable.update { it.copy(importReturnTarget = "", importHasParent = false, importPreview = null, importChain = emptyList(), activeRepository = preview.origin,
                 enabledRepositories = enabledAfterImport, selectedSource = "", selectedSourceDigest = "",
                 categories = emptyList(), category = "", items = emptyList(), detail = null, sourceFilters = emptyMap(), selectedFilters = emptyMap(),
                 searchStatuses = emptyList(), catalogAnchor = "", catalogAnchorIndex = -1, epg = null, epgUrl = "", liveAnchor = "",
-                message = if (pendingDynamicSources.isNotEmpty()) "$baseSummary · 正在自动预检并启用 ${pendingDynamicSources.size} 个动态源…" else baseSummary) }
+                message = "") }
             if (pendingDynamicSources.isNotEmpty()) {
                 preflightAllRuntimes(
                     currentRepositoryOnly = true,
@@ -1905,7 +2054,6 @@ class AppModel internal constructor(application: Application, private val store:
                     mutable.update { it.copy(revisionRestore = null, revisionHistory = null) }; refresh()
                 }
             }
-            message("已将修订 ${plan.snapshot.revision} 的内容保存为新修订 ${committed!!.revision}；变化的动态来源需重新审核，收藏历史保留")
         }
     }
     fun confirmRepositoryDeletion() {
@@ -1944,7 +2092,7 @@ class AppModel internal constructor(application: Application, private val store:
                     mutable.update { it.copy(repositoryDeletion = null) }; refresh()
                 }
             }
-            message("已删除此仓库的 ${preview.sources} 个来源及 ${preview.snapshots} 份修订，收藏历史保留${if (cleanupFailed) "；部分登录态文件清理失败，已失去来源授权" else ""}")
+            if (cleanupFailed) message("仓库已删除，但部分登录态文件清理失败（已失去来源授权）")
         }
     }
     fun favorite(media: Media) { viewModelScope.launch {
@@ -2146,7 +2294,7 @@ class AppModel internal constructor(application: Application, private val store:
             } finally { retriever.release() }
         } }
         withContext(Dispatchers.IO) { store.saveMusic(songs) }
-        message("已添加 ${songs.size} 个本地媒体"); refreshMusic()
+        refreshMusic()
     }
     override fun onCleared() { runtimeBatchJob?.cancel(); batchMutationJob?.cancel(); sourceBatchJob?.cancel(); detailJob?.cancel(); updateJob?.cancel(); request?.cancel(); super.onCleared() }
 }

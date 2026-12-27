@@ -331,10 +331,13 @@ internal class BlurayLpcmReader(
  * （0x80 LPCM、0x82 DTS、0x83 TrueHD+AC3 Core、0x84 Blu-ray E-AC3、0x85 DTS-HD HR、0x86 DTS-HD MA、0xA1/0xA2 副音轨），
  * 其余视频/音频/字幕类型继续委派给 Media3 默认实现。
  */
-internal class BlurayTsPayloadReaderFactory : TsPayloadReader.Factory {
+internal class BlurayTsPayloadReaderFactory(
+    private val dvCoordinator: BlurayDvSessionCoordinator? = null,
+) : TsPayloadReader.Factory {
     private val delegate = DefaultTsPayloadReaderFactory(
         DefaultTsPayloadReaderFactory.FLAG_ENABLE_HDMV_DTS_AUDIO_STREAMS,
     )
+    private var hevcVideoTrackCount = 0
 
     override fun createInitialPayloadReaders(): SparseArray<TsPayloadReader> =
         delegate.createInitialPayloadReaders()
@@ -342,6 +345,21 @@ internal class BlurayTsPayloadReaderFactory : TsPayloadReader.Factory {
     override fun createPayloadReader(streamType: Int, esInfo: TsPayloadReader.EsInfo): TsPayloadReader? {
         val lang = esInfo.language
         val role = esInfo.roleFlags
+        if (dvCoordinator != null) {
+            if (streamType == TsExtractor.TS_STREAM_TYPE_H265) {
+                hevcVideoTrackCount++
+                if (hevcVideoTrackCount == 1) {
+                    val blReader = delegate.createPayloadReader(streamType, esInfo) ?: return null
+                    return BlurayDvBlWrapperReader(blReader, dvCoordinator)
+                }
+                Log.i("FreedeskIso", "PMT video streamType=0x24 #2 (Blu-ray DV EL/RPU)")
+                return PesReader(BlurayDvElElementaryReader(dvCoordinator))
+            }
+            if (streamType == 0x06 && BlurayDvDescriptorUtil.hasDolbyVisionDescriptor(esInfo.descriptorBytes)) {
+                Log.i("FreedeskIso", "PMT private streamType=0x06 (Blu-ray DV EL/RPU)")
+                return PesReader(BlurayDvElElementaryReader(dvCoordinator))
+            }
+        }
         return when (streamType) {
             BlurayTsAudioUtil.STREAM_TYPE_HDMV_LPCM -> {
                 Log.i("FreedeskIso", "PMT audio streamType=0x80 (HDMV LPCM) lang=${lang.orEmpty()}")
@@ -383,17 +401,24 @@ internal class BlurayTsPayloadReaderFactory : TsPayloadReader.Factory {
     }
 }
 
-/** 构造蓝光 ISO / M2TS 专用 ExtractorsFactory：蓝光 TsExtractor 置顶，后接默认提取器以兼容内嵌 MKV/MP4 的 ISO。 */
-internal fun buildBlurayExtractorsFactory(): ExtractorsFactory {
-    val fallback = DefaultExtractorsFactory()
+/** 构造蓝光 ISO / M2TS 专用 ExtractorsFactory：蓝光 TsExtractor 置顶（含双轨 DV RPU 合流），后接默认提取器以兼容内嵌 MKV/MP4 的 ISO。 */
+internal fun buildBlurayExtractorsFactory(
+    dvConfigProvider: (() -> DolbyVisionInterceptConfig)? = null,
+): ExtractorsFactory {
+    val baseFallback: ExtractorsFactory = if (dvConfigProvider != null) {
+        DolbyVisionExtractorsFactory(DefaultExtractorsFactory(), dvConfigProvider)
+    } else {
+        DefaultExtractorsFactory()
+    }
     return ExtractorsFactory {
+        val coordinator = dvConfigProvider?.let { BlurayDvSessionCoordinator(it()) }
         val blurayTs = TsExtractor(
             TsExtractor.MODE_SINGLE_PMT,
             TimestampAdjuster(0),
-            BlurayTsPayloadReaderFactory(),
+            BlurayTsPayloadReaderFactory(coordinator),
             4 * 1024 * 1024,
         )
-        val others = fallback.createExtractors().filterNot { it is TsExtractor }
+        val others = baseFallback.createExtractors().filterNot { it is TsExtractor }
         (listOf<Extractor>(blurayTs) + others).toTypedArray()
     }
 }

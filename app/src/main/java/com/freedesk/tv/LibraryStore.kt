@@ -11,16 +11,42 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 class FreedeskApplication : android.app.Application(), coil.ImageLoaderFactory {
+    private fun currentProcessSuffix(): String {
+        val raw = if (android.os.Build.VERSION.SDK_INT >= 28) {
+            runCatching { getProcessName() }.getOrNull().orEmpty()
+        } else {
+            runCatching {
+                java.io.File("/proc/self/cmdline").readText(Charsets.UTF_8).substringBefore('\u0000').trim()
+            }.getOrNull().orEmpty()
+        }
+        return raw.substringAfterLast(':', "")
+    }
+
     override fun onCreate() {
         super.onCreate()
-        NetworkRulesStore.init(this)
-        SkipMemoryStore.init(this)
+        val suffix = currentProcessSuffix()
         // Android 9+ forbids two processes opening the same WebView data directory.
         // Keep source login, the main login profile, and YouTube device verification isolated.
-        if (android.os.Build.VERSION.SDK_INT >= 28) {
-            val suffix = getProcessName().substringAfterLast(':', "")
-            if (suffix == "sources" || suffix == "youtube") android.webkit.WebView.setDataDirectorySuffix(suffix)
+        if (android.os.Build.VERSION.SDK_INT >= 28 && (suffix == "sources" || suffix == "youtube")) {
+            android.webkit.WebView.setDataDirectorySuffix(suffix)
         }
+        // 极速冷启动：主线程仅记录存储路径（<0.1ms，零磁盘 IO、零线程创建），
+        // 首帧稳定 450ms 后统一由单个低优先级后台线程串行预热，避免与首帧抢占 ARMv7 CPU。
+        NetworkRulesStore.bindOnly(this)
+        if (suffix.isEmpty()) {
+            SkipMemoryStore.bindOnly(this)
+            ParserHealthMemory.bindOnly(java.io.File(cacheDir, "parser-health-v1.json"))
+        }
+        android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+            Thread({
+                runCatching { android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND) }
+                runCatching { NetworkRulesStore.warmLoad() }
+                if (suffix.isEmpty()) {
+                    runCatching { SkipMemoryStore.warmLoad() }
+                    runCatching { ParserHealthMemory.warmLoad() }
+                }
+            }, "freedesk-bg-warmup").apply { isDaemon = true }.start()
+        }, 450L)
     }
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
     override fun newImageLoader(): coil.ImageLoader = coil.ImageLoader.Builder(this)

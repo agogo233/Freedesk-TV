@@ -400,6 +400,25 @@ internal object NetworkRulesStore {
         reloadIfChanged()
     }
 
+    /** 仅绑定文件路径（零磁盘 IO、零线程创建），由统一延迟低优预热或首次读取触发加载。 */
+    fun bindOnly(context: Context) {
+        storageFile = File(context.applicationContext.filesDir, FILE_NAME)
+    }
+
+    fun warmLoad() = reloadIfChanged()
+
+    /** 冷启动专用：主线程仅绑定文件路径，在后台 IO 线程异步预热，避免阻塞首帧。 */
+    fun initAsync(context: Context) {
+        storageFile = File(context.applicationContext.filesDir, FILE_NAME)
+        startupIoExecutor.execute { runCatching { reloadIfChanged() } }
+    }
+
+    private val startupIoExecutor: java.util.concurrent.ExecutorService by lazy {
+        java.util.concurrent.Executors.newSingleThreadExecutor { r ->
+            Thread(r, "network-rules-init").apply { isDaemon = true }
+        }
+    }
+
     /** 供单元测试直接注入内存状态，不依赖 Android Context。 */
     internal fun setInMemoryForTest(bundle: NetworkRuleBundle, dohEnabled: Boolean = true) {
         storageFile = null

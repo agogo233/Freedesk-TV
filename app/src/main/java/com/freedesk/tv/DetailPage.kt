@@ -168,9 +168,10 @@ import kotlinx.coroutines.launch
                     .map(String::trim).filter(String::isNotBlank).distinct()
             }
             TvSurfaceCard(focused = false, modifier = Modifier.fillMaxWidth(), cornerRadius = 16.dp) {
+                val narrowDetail = availableWidth < 520f
                 Row(
-                    Modifier.fillMaxWidth().padding(18.dp),
-                    horizontalArrangement = Arrangement.spacedBy(20.dp),
+                    Modifier.fillMaxWidth().padding(if (narrowDetail) 14.dp else 18.dp),
+                    horizontalArrangement = Arrangement.spacedBy(if (narrowDetail) 12.dp else 20.dp),
                     verticalAlignment = Alignment.Top,
                 ) {
                     val context = LocalContext.current
@@ -183,7 +184,7 @@ import kotlinx.coroutines.launch
                         val placeholderBg = if (LocalTvPalette.current.isDark) Raised else Color(0xFFDCE6F0)
                         Box(
                             Modifier
-                                .width(if (display.largeText) 116.dp else 184.dp)
+                                .width(if (display.largeText || narrowDetail) 112.dp else 184.dp)
                                 .aspectRatio(2f / 3f)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(placeholderBg)

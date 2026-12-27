@@ -35,13 +35,34 @@ import androidx.tv.material3.Text
     var donePending by remember { mutableStateOf(false) }
     val completed by rememberUpdatedState(onDone)
     val browse = remember { FocusRequester() }; val editor = remember { FocusRequester() }
+    val display = LocalTvDisplay.current
     val inputMode = LocalInputModeManager.current
     val manager = LocalFocusManager.current; val keyboard = LocalSoftwareKeyboardController.current
     var consumeKey by remember { mutableStateOf<Key?>(null) }
     val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
     var sawIme by remember { mutableStateOf(false) }
+    var touchEditing by remember { mutableStateOf(false) }
+    var sawEditorFocus by remember { mutableStateOf(false) }
+    fun startEditing(fromTouch: Boolean) {
+        touchEditing = fromTouch || !display.television || inputMode.inputMode == InputMode.Touch
+        sawEditorFocus = false
+        editing = true
+    }
     fun stop(next: Boolean = false, done: Boolean = false) {
-        keyboard?.hide(); inputMode.requestInputMode(InputMode.Keyboard); nextPending = next; donePending = done; returning = true; editing = false
+        keyboard?.hide()
+        sawEditorFocus = false
+        if (touchEditing) {
+            if (!display.television) inputMode.requestInputMode(InputMode.Touch)
+            manager.clearFocus(force = true)
+            editing = false
+            if (done) completed?.invoke()
+        } else {
+            inputMode.requestInputMode(InputMode.Keyboard)
+            nextPending = next
+            donePending = done
+            returning = true
+            editing = false
+        }
     }
     BackHandler(editing) { stop() }
     LaunchedEffect(editing, imeVisible) {
@@ -85,12 +106,15 @@ import androidx.tv.material3.Text
             } else if (editing && event.key in listOf(Key.Back, Key.Escape)) {
                 consumeKey = event.key; stop(); true
             } else if (!editing && event.key in listOf(Key.DirectionCenter, Key.Enter, Key.NumPadEnter)) {
-                if (event.type == KeyEventType.KeyUp) editing = true
+                if (event.type == KeyEventType.KeyUp) startEditing(fromTouch = false)
                 true
             } else false
         }
-        .clickable { editing = true }.padding(horizontal = 16.dp, vertical = 12.dp)) {
-        if (editing) BasicTextField(value, change, Modifier.fillMaxWidth().focusRequester(editor),
+        .clickable { startEditing(fromTouch = true) }.padding(horizontal = 16.dp, vertical = 12.dp)) {
+        if (editing) BasicTextField(value, change, Modifier.fillMaxWidth().focusRequester(editor).onFocusChanged {
+                if (it.isFocused) sawEditorFocus = true
+                else if (sawEditorFocus && editing) stop()
+            },
             cursorBrush = SolidColor(FocusOutline),
             textStyle = TextStyle(color = Ink, fontSize = maxOf(20f, 20 * uiScale).sp), singleLine = true,
             visualTransformation = if (password) PasswordVisualTransformation() else VisualTransformation.None,
@@ -102,7 +126,7 @@ import androidx.tv.material3.Text
             Text(if (value.isBlank()) hint else if (password) "•".repeat(value.length.coerceAtMost(24)) else value,
                 modifier = Modifier.weight(1f),
                 color = if (value.isBlank()) Muted else Ink, fontSize = 20.sp, maxLines = 1, overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis)
-            if (activeFocus) TvLabel("按确认键编辑", color = Muted, fontSize = 14.sp, maxLines = 1)
+            if (activeFocus && display.television && inputMode.inputMode != InputMode.Touch) TvLabel("按确认键编辑", color = Muted, fontSize = 14.sp, maxLines = 1)
         }
     }
 }
