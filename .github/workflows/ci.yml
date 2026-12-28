@@ -41,7 +41,10 @@ jobs:
           cache-read-only: ${{ github.ref != 'refs/heads/main' }}
 
       - name: Compile debug APK
-        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug
+        run: ./gradlew --no-daemon --stacktrace :app:assembleDebug -PtargetAbi=arm64-v8a
+
+      - name: Compile compat-lab
+        run: ./gradlew --no-daemon --stacktrace :compat-lab:assembleDebug
 
       - name: Unit tests
         run: ./gradlew --no-daemon --stacktrace :app:testDebugUnitTest
