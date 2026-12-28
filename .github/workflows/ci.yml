@@ -32,8 +32,8 @@ jobs:
       - name: Install Android platform
         run: |
           SM=$(ls -d "$ANDROID_HOME"/cmdline-tools/*/bin/sdkmanager | head -1)
-          yes | "$SM" --licenses > /dev/null 2>&1 || true
-          "$SM" "platforms;android-37"
+          (yes || true) | "$SM" --licenses > /dev/null 2>&1 || true
+          "$SM" "platforms;android-37.0"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
