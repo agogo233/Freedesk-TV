@@ -555,7 +555,7 @@ private val appearanceInsets = listOf(0, 16, 32, 48)
                             TvSettingRow(
                                 "手机扫码远程助手",
                                 if (active) remoteStatusSummary else "打开二维码",
-                                supportingText = "微信 / 浏览器扫码免配对码直连，支持虚拟遥控、搜片、推流与推配置；关闭弹窗后继续在后台保活",
+                                supportingText = "微信 / 浏览器扫码免配对码直连，支持虚拟遥控、搜片、推流与推配置；首次遥控需在电视上允许授权，关闭弹窗后继续在后台保活",
                                 active = active,
                                 onClick = openPairing,
                             )

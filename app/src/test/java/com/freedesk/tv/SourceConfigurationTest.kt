@@ -8,23 +8,6 @@ import org.junit.Test
 import java.io.File
 
 class SourceConfigurationTest {
-    @Test fun pinnedCurrentProtectedPackageKeepsApprovalSeparateAndRejectsRewrittenKeys() {
-        val path = System.getenv("FREEDESK_REVIEWED_RUNTIME_FILE")
-        assumeTrue(!path.isNullOrBlank())
-        val source = Source("owned", "owned", "csp_AiNewGuanYingGuard", 3,
-            spider = ProtectedDexProfiles.CURRENT_URL, siteKey = "AiNewGuanYing")
-        val inspection = RuntimePackage.inspect(File(path!!).readBytes(), RuntimeReference.from(source))
-        assertEquals(ProtectedDexProfiles.CURRENT_SHA, inspection.sha256)
-        assertEquals(ProtectedDexProfiles.CURRENT, inspection.protectedDexProfile)
-        assertTrue(inspection.protectedDexExecutable)
-        ProtectedDexProfiles.validate(source, inspection)
-        assertFalse(source.runtimeApproved)
-        assertThrows(IllegalArgumentException::class.java) {
-            ProtectedDexProfiles.validate(source.copy(siteKey = "merged_01_AiNewGuanYing"), inspection)
-        }
-        assertFalse(inspection.copy(sha256 = "0".repeat(64)).protectedDexExecutable)
-        assertFalse(inspection.copy(protectedPayloads = emptyList()).protectedDexExecutable)
-    }
     @Test fun repairedMergedConfigurationPreservesAllStoredIdsAndSixtyHighResolutionLabels() {
         val path = System.getenv("FREEDESK_MERGED_CONFIG")
         assumeTrue(!path.isNullOrBlank())

@@ -77,9 +77,7 @@ internal class SourceCompatibilityChecker(
                     } catch (_: IllegalArgumentException) { return@withTimeout result(SourceCheckState.EMPTY) }
                     if (!inspection.executable || !deviceCompatible(inspection)) return@withTimeout result(SourceCheckState.UNSUPPORTED)
                     try {
-                        if (inspection.protectedDexExecutable) ProtectedDexProfiles.validate(source, inspection)
                         if (inspection.restrictedDexExecutable) RestrictedDexProfiles.validate(source, inspection)
-                        if (inspection.eggpDexExecutable) EggpDexProfile.validate(source, inspection)
                     } catch (_: IllegalArgumentException) { return@withTimeout result(SourceCheckState.UNSUPPORTED) }
                     if (!source.runtimeApproved || source.runtimeSha256 != inspection.sha256) return@withTimeout result(SourceCheckState.NEEDS_APPROVAL)
                     if (!source.enabled) return@withTimeout result(SourceCheckState.DISABLED)

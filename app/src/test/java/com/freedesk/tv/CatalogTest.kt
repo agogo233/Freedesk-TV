@@ -91,42 +91,6 @@ class CatalogTest {
             CatalogParser.json(raw.replace("\"大陆\"", "\"" + long + "\""), source)
         }
     }
-    @Test fun eggpInitializationRequiresRecordedRootAndEntryAndDoesNotApproveOtherSites() {
-        val source = Source("owned-eggp-profile", "瓜子", "csp_Gz360", 3, siteKey = "瓜子影视", spider = EggpDexProfile.RUNTIME_URL)
-        val inspection = RuntimeInspection(EggpDexProfile.ROOT_SHA, 1024, false, 1, 1, true, emptyList(), false,
-            codeLoading = true, processExecution = true, dexLoading = true, eggpDexProfile = EggpDexProfile.ID)
-        assertTrue(inspection.eggpDexExecutable)
-        EggpDexProfile.validate(source, inspection)
-        assertFalse(source.runtimeApproved)
-        val legacy = stableId(source.id, source.url, source.origin, source.configBase, source.spider, source.siteConfig, source.headers.toSortedMap().toString(), source.siteKey)
-        assertNotEquals(legacy, source.configDigest)
-        assertFalse(source.copy(runtimeSha256 = inspection.sha256, runtimeConfigDigest = legacy, runtimeApprovedAt = 1).runtimeApproved)
-        assertEquals("", EggpDexProfile.identify("0".repeat(64), "com.github.catvod.spider.Gz360"))
-        assertEquals("", EggpDexProfile.identify(inspection.sha256, "com.github.catvod.spider.UnknownEntry"))
-        assertFalse(inspection.copy(sha256 = "0".repeat(64)).eggpDexExecutable)
-        assertFalse(inspection.copy(nativeLoading = true).eggpDexExecutable)
-        assertFalse(inspection.copy(protectedPayload = true).eggpDexExecutable)
-        assertThrows(IllegalArgumentException::class.java) { EggpDexProfile.validate(source.copy(siteKey = "独播影视"), inspection) }
-        assertThrows(IllegalArgumentException::class.java) { EggpDexProfile.validate(source.copy(spider = "https://example.org/changed.jar"), inspection) }
-        assertThrows(IllegalArgumentException::class.java) { EggpDexProfile.validate(source.copy(url = "csp_Duboku"), inspection) }
-    }
-    @Test fun eggpPackageContractBindsDeclaredPairsAndPreservesExistingGuaziApprovalPolicy() {
-        val source = Source("owned-eggp-ikan", "爱看", "csp_Ikanbot", 3, siteKey = "爱看机器人", spider = EggpDexProfile.RUNTIME_URL)
-        val inspection = RuntimeInspection(EggpDexProfile.ROOT_SHA, 1024, false, 1, 1, true, emptyList(), false,
-            codeLoading = true, processExecution = true, dexLoading = true, eggpDexProfile = EggpDexProfile.PACKAGE)
-        EggpDexProfile.validate(source, inspection)
-        assertFalse(source.runtimeApproved)
-        assertEquals(EggpDexProfile.PACKAGE, EggpDexProfile.identify(inspection.sha256, "com.github.catvod.spider.Ikanbot"))
-        assertEquals("", EggpDexProfile.identify(inspection.sha256, "com.github.catvod.spider.Init"))
-        for (changed in listOf(source.copy(siteKey = "瓜子影视"), source.copy(url = "csp_Gz360"), source.copy(spider = "https://example.org/replacement.jar"))) {
-            assertThrows(IllegalArgumentException::class.java) { EggpDexProfile.validate(changed, inspection) }
-        }
-        assertThrows(IllegalArgumentException::class.java) { EggpDexProfile.validate(source, inspection.copy(sha256 = "f".repeat(64))) }
-        val guazi = source.copy(url = "csp_Gz360", siteKey = "瓜子影视")
-        val legacy = stableId(guazi.id, guazi.url, guazi.origin, guazi.configBase, guazi.spider, guazi.siteConfig, guazi.headers.toSortedMap().toString(), guazi.siteKey)
-        assertEquals(stableId(legacy, EggpDexProfile.ID), guazi.configDigest)
-        assertEquals(EggpDexProfile.ID, EggpDexProfile.policyTag(guazi))
-    }
     @Test fun currentJpysProfileBindsItsOwnRootAndDoesNotInheritOldApproval() {
         val root = "6147c81ecbb15a9d77bc606f57382aa0d0434c3da255da8113350d25135c88c2"
         val source = Source("owned-current-profile", "金牌", "csp_Jpys", 3, siteKey = "csp_Jpys",
@@ -574,24 +538,6 @@ class CatalogTest {
         assertTrue(approved.runtimeApproved)
         assertFalse(approved.copy(siteKey = "other-key").runtimeApproved)
         assertEquals("config-key", Source.from(approved.json()).siteKey)
-    }
-
-    @Test fun protectedProfileRequiresPinnedRootDeclaredEntryKeyAndRuntimeUrlWithoutAutomaticApproval() {
-        val source = Source("owned-protected-profile", "瓜子", "csp_WexAiGuaZiGuard", 3,
-            spider = ProtectedDexProfiles.RUNTIME_URL, siteKey = "WexAiGuaZi")
-        val inspection = RuntimeInspection(ProtectedDexProfiles.ROOT_SHA, 1, false, 1, 1, true,
-            listOf("arm64-v8a"), true, nativeLibraries = listOf(NativeLibraryInfo("assets/wexguard_v8.so", "arm64-v8a", "a".repeat(64), 1, false)),
-            protectedDexProfile = ProtectedDexProfiles.NEWWEX)
-        assertTrue(inspection.protectedDexExecutable)
-        assertFalse(source.runtimeApproved)
-        ProtectedDexProfiles.validate(source, inspection)
-        assertEquals(ProtectedDexProfiles.NEWWEX, ProtectedDexProfiles.identify(inspection.sha256, "com.github.catvod.spider.WexAiGuaZiGuard"))
-        assertEquals("", ProtectedDexProfiles.identify("a".repeat(64), "com.github.catvod.spider.WexAiGuaZiGuard"))
-        assertEquals("", ProtectedDexProfiles.identify(inspection.sha256, "com.github.catvod.spider.BaseSpiderGuard"))
-        assertThrows(IllegalArgumentException::class.java) { ProtectedDexProfiles.validate(source.copy(siteKey = "unknown"), inspection) }
-        assertThrows(IllegalArgumentException::class.java) { ProtectedDexProfiles.validate(source.copy(spider = "https://example.org/other.jar"), inspection) }
-        assertThrows(IllegalArgumentException::class.java) { ProtectedDexProfiles.validate(source.copy(url = "csp_BaseSpiderGuard"), inspection) }
-        assertFalse(inspection.copy(sha256 = "b".repeat(64)).protectedDexExecutable)
     }
 
     @Test fun nativeElfChecksAbiLoadBoundsAndSixteenKilobyteAlignment() {

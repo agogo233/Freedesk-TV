@@ -29,6 +29,7 @@ internal enum class PairingPayloadKind(val label: String) {
     JSON("JSON 配置"),
     URL("配置链接"),
     FILE("本地文件"),
+    REMOTE_AUTH("遥控授权"),
 }
 
 internal data class PairingRequest(
@@ -89,6 +90,8 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
     @Volatile private var codeValue = ""
     @Volatile private var lastClientAddr = ""
     @Volatile private var lastClientSeenAt = 0L
+    // 电视端显式批准过遥控权限的设备 IP（会话级，start/stop 时清空）；未批准设备的 remote-* 请求一律 403。
+    private val approvedClients = mutableSetOf<String>()
     val pending = ConcurrentLinkedQueue<PairingRequest>()
     @Volatile var onPending: (() -> Unit)? = null
     @Volatile var onRemoteSearch: ((String) -> Unit)? = null
@@ -116,6 +119,7 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
         codeValue = (1..6).map { random.nextInt(10) }.joinToString("")
         attempts.clear(); lockUntil = 0
         lastClientAddr = ""; lastClientSeenAt = 0L
+        approvedClients.clear()
         expiresAt = if (ttlMs == 0L) Long.MAX_VALUE else monotonicMs() + ttlMs
         running.set(true)
         if (ttlMs > 0L) {
@@ -187,6 +191,7 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
         connections.forEach { runCatching { it.close() } }; connections.clear()
         nonceValue = ""; codeValue = ""
         lastClientAddr = ""; lastClientSeenAt = 0L
+        approvedClients.clear()
         pending.clear()
         expiresAt = 0
     }
@@ -210,6 +215,15 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
         if (!isRunning()) return null
         val request = pending.firstOrNull { it.id == id } ?: return null
         return request.takeIf { pending.remove(it) }
+    }
+
+    @Synchronized fun approveClient(address: String, expectedNonce: String = nonceValue) {
+        if (address.isBlank() || !isRunning() || nonceValue.isBlank() || nonceValue != expectedNonce) return
+        approvedClients += address
+    }
+
+    @Synchronized fun rejectRequest(id: String) {
+        pending.removeAll { it.id == id }
     }
 
     fun lanAddress(): String {
@@ -412,6 +426,7 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
                         activeServer = server,
                         session = payload.optString("session"),
                         code = payload.optString("code"),
+                        sourceAddress = connection.inetAddress.hostAddress.orEmpty(),
                         rawUrl = payload.optString("url"),
                         rawTitle = payload.optString("title"),
                     )
@@ -419,12 +434,14 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
                         activeServer = server,
                         session = payload.optString("session"),
                         code = payload.optString("code"),
+                        sourceAddress = connection.inetAddress.hostAddress.orEmpty(),
                         rawQuery = payload.optString("query"),
                     )
                     else -> handleRemoteKey(
                         activeServer = server,
                         session = payload.optString("session"),
                         code = payload.optString("code"),
+                        sourceAddress = connection.inetAddress.hostAddress.orEmpty(),
                         rawKey = payload.optString("key"),
                     )
                 }
@@ -507,17 +524,27 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
     internal fun handleRemotePlay(
         session: String,
         code: String,
+        sourceAddress: String,
         rawUrl: String,
         rawTitle: String = "",
         activeServer: ServerSocket? = socket,
     ): Pair<Int, String> {
         val url = rawUrl.trim()
         val title = rawTitle.trim().take(80)
+        var approvalEnqueued = false
         val result = synchronized(this) {
             when {
                 activeServer == null || socket !== activeServer || !isRunning() -> 410 to "配对会话已结束，请重新扫码"
                 session != nonceValue || nonceValue.isBlank() -> 401 to "配对会话已变化，请刷新页面"
                 !codeAllowed(code) -> 429 to "短码错误或尝试过于频繁"
+                sourceAddress.isBlank() -> 403 to "无法识别设备地址"
+                !clientApproved(sourceAddress) -> {
+                    if (pending.size >= 8) 429 to "待确认列表已满，请先在电视上处理已有请求"
+                    else {
+                        approvalEnqueued = requestClientApproval(sourceAddress)
+                        403 to "该设备尚未获得遥控授权，请在电视上确认"
+                    }
+                }
                 url.isBlank() || url.length > 4096 ||
                     !(url.startsWith("http://", true) || url.startsWith("https://", true) ||
                         url.startsWith("rtmp://", true) || url.startsWith("rtsp://", true) || url.startsWith("smb://", true)) ->
@@ -525,6 +552,7 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
                 else -> 200 to "已推送至电视播放${if (title.isNotBlank()) "：$title" else ""}"
             }
         }
+        if (approvalEnqueued) runCatching { onPending?.invoke() }
         if (result.first == 200) runCatching { onRemotePlay?.invoke(url, title.ifBlank { "手机推流视频" }) }
         return result
     }
@@ -532,19 +560,30 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
     internal fun handleRemoteSearch(
         session: String,
         code: String,
+        sourceAddress: String,
         rawQuery: String,
         activeServer: ServerSocket? = socket,
     ): Pair<Int, String> {
         val query = rawQuery.trim().take(60)
+        var approvalEnqueued = false
         val result = synchronized(this) {
             when {
                 activeServer == null || socket !== activeServer || !isRunning() -> 410 to "配对会话已结束，请重新扫码"
                 session != nonceValue || nonceValue.isBlank() -> 401 to "配对会话已变化，请刷新页面"
                 !codeAllowed(code) -> 429 to "短码错误或尝试过于频繁"
+                sourceAddress.isBlank() -> 403 to "无法识别设备地址"
+                !clientApproved(sourceAddress) -> {
+                    if (pending.size >= 8) 429 to "待确认列表已满，请先在电视上处理已有请求"
+                    else {
+                        approvalEnqueued = requestClientApproval(sourceAddress)
+                        403 to "该设备尚未获得遥控授权，请在电视上确认"
+                    }
+                }
                 query.isBlank() -> 400 to "请输入要搜索的影片名或关键词"
                 else -> 200 to "已发送到电视搜索：$query"
             }
         }
+        if (approvalEnqueued) runCatching { onPending?.invoke() }
         if (result.first == 200) runCatching { onRemoteSearch?.invoke(query) }
         return result
     }
@@ -552,19 +591,30 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
     internal fun handleRemoteKey(
         session: String,
         code: String,
+        sourceAddress: String,
         rawKey: String,
         activeServer: ServerSocket? = socket,
     ): Pair<Int, String> {
         val key = rawKey.trim().uppercase()
+        var approvalEnqueued = false
         val result = synchronized(this) {
             when {
                 activeServer == null || socket !== activeServer || !isRunning() -> 410 to "配对会话已结束，请重新扫码"
                 session != nonceValue || nonceValue.isBlank() -> 401 to "配对会话已变化，请刷新页面"
                 !codeAllowed(code) -> 429 to "短码错误或尝试过于频繁"
+                sourceAddress.isBlank() -> 403 to "无法识别设备地址"
+                !clientApproved(sourceAddress) -> {
+                    if (pending.size >= 8) 429 to "待确认列表已满，请先在电视上处理已有请求"
+                    else {
+                        approvalEnqueued = requestClientApproval(sourceAddress)
+                        403 to "该设备尚未获得遥控授权，请在电视上确认"
+                    }
+                }
                 key !in ALLOWED_REMOTE_KEYS -> 400 to "不支持的遥控按键：$key"
                 else -> 200 to "已发送按键：$key"
             }
         }
+        if (approvalEnqueued) runCatching { onPending?.invoke() }
         if (result.first == 200) runCatching { onRemoteKey?.invoke(key) }
         return result
     }
@@ -581,6 +631,15 @@ internal class PairingServer(private val monotonicMs: () -> Long = { System.nano
             return false
         }
         attempts.clear()
+        return true
+    }
+
+    private fun clientApproved(address: String): Boolean = address.isNotBlank() && address in approvedClients
+
+    private fun requestClientApproval(address: String): Boolean {
+        if (address.isBlank() || pending.any { it.kind == PairingPayloadKind.REMOTE_AUTH && it.sourceAddress == address }) return false
+        if (pending.size >= 8) return false
+        pending.add(PairingRequest(hex(8), address, "", System.currentTimeMillis(), PairingPayloadKind.REMOTE_AUTH))
         return true
     }
 

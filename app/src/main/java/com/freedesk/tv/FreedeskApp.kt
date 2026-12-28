@@ -839,7 +839,13 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                         remoteRequests = snap
                         if (snap.isNotEmpty() && !pairingOpen) {
                             pairingOpen = true
-                            model.message("收到手机推送的配置，请确认导入")
+                            val hasAuth = snap.any { it.kind == PairingPayloadKind.REMOTE_AUTH }
+                            val hasConfig = snap.any { it.kind != PairingPayloadKind.REMOTE_AUTH }
+                            model.message(when {
+                                hasAuth && hasConfig -> "有新的遥控授权与配置推送待确认"
+                                hasAuth -> "有设备请求遥控授权，请在电视上确认"
+                                else -> "收到手机推送的配置，请确认导入"
+                            })
                         }
                     }
                 }
@@ -1980,7 +1986,7 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                         Text(when {
                             inspection.protectedDexExecutable -> "已匹配固定保护加载档案；初始化会载入包内二级代码，搜索与播放仍需分别验证。"
                             inspection.genericProtectedDexExecutable -> "已识别通用保护壳 DEX／JNI 契约（运行时由包内原生库解密加载二级代码）。仅在信任配置来源时批准；包更新导致 SHA-256 变化后自动失效。"
-                            else -> "保护载荷缺少匹配的原生库或 Init 入口，无法安全加载。"
+                            else -> "保护壳执行契约已移除，此类运行包不予批准。"
                         }, color = Amber, fontSize = 14.sp)
                     }
                     Text("此检查不执行代码，也不代表目录或播放兼容。ELF载入段对齐检查不能代替原生库的系统版本与实际加载验收。", color = Muted)
@@ -1997,8 +2003,7 @@ fun FreedeskApp(state: AppState, model: AppModel, controller: MediaController?, 
                     inspection.jsExecutable -> Text("JS 档案可进入执行批准。仅在已核查脚本来源时允许；脚本在受限运行时内执行但共享应用网络身份。批准仅绑定此站点、配置与上方摘要，配置或文件变化即失效。", color = Amber)
                     inspection.plainExecutable -> Text("普通 DEX 可进入执行批准。仅在已核查并信任作者时允许；独立来源进程共享应用权限，不是安全沙箱。批准仅绑定此站点、配置与上方摘要，配置变化即失效。", color = Amber)
                 }
-                if (inspection.protectedDexProfile == ProtectedDexProfiles.CURRENT) Text("新版固定包实验适配：尚未完成本机播放验收。仅在信任此插件时批准；首次运行仍可能遇到初始化或登录问题。", color = Amber)
-                if (inspection.executable) TvAction("我已核查并信任，允许此摘要执行", primary = true, onClick = model::approveRuntime)
+                 if (inspection.executable) TvAction("我已核查并信任，允许此摘要执行", primary = true, onClick = model::approveRuntime)
                 TvAction("关闭", Modifier.focusRequester(closeFocus), onClick = model::dismissRuntime)
             }
             }
@@ -2256,6 +2261,7 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
     PairingPayloadKind.URL -> request.config
     PairingPayloadKind.FILE -> "${request.fileName.ifBlank { "未命名文件" }}（$kb KB）"
     PairingPayloadKind.JSON -> "JSON 配置文本（$kb KB）"
+    PairingPayloadKind.REMOTE_AUTH -> "来自 ${request.sourceAddress} 的遥控授权请求，允许后该设备可直接遥控、搜片与推流（推配置仍需确认）"
 }
 
 @Composable private fun PairingDialog(
@@ -2335,7 +2341,7 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
                                 TvSurfaceCard(focused = false, modifier = Modifier.fillMaxWidth(), cornerRadius = 12.dp) {
                                     Column(Modifier.fillMaxWidth().padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                                         Text("支持能力：虚拟遥控 · 手机搜片 · 直链推流 · 推送配置", color = Ink, fontSize = 14.sp, fontWeight = FontWeight.Medium)
-                                        Text("关闭本窗口后服务将继续在后台保活，手机可持续遥控与搜片；手机浏览器可收藏地址免重扫。", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
+                                        Text("关闭本窗口后服务将继续在后台保活；首次遥控需在电视上允许该设备授权，此后本次会话可直接遥控与搜片。", color = Muted, fontSize = 12.sp, lineHeight = 17.sp)
                                     }
                                 }
                                 if (requests.isNotEmpty()) {
@@ -2350,12 +2356,21 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
                                                     val summary = remember(request.id, request.config) { pairingSummary(request) }
                                                     Text(summary, color = Ink, fontSize = 14.sp, maxLines = 2, overflow = TextOverflow.Ellipsis)
                                                     Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                                        TvAction("确认导入", if (index == 0) Modifier.focusRequester(firstConfirmFocus) else Modifier, primary = true) {
+                                                        TvAction(
+                                                            if (request.kind == PairingPayloadKind.REMOTE_AUTH) "允许遥控" else "确认导入",
+                                                            if (index == 0) Modifier.focusRequester(firstConfirmFocus) else Modifier,
+                                                            primary = true,
+                                                        ) {
+                                                            val sessionNonce = server.nonce
                                                             val confirmed = server.takeRequest(request.id)
                                                             onRefreshRequests()
                                                             if (confirmed != null) {
                                                                 onKeepBackground()
                                                                 when (confirmed.kind) {
+                                                                    PairingPayloadKind.REMOTE_AUTH -> {
+                                                                        server.approveClient(confirmed.sourceAddress, sessionNonce)
+                                                                        model.message("已允许设备 ${confirmed.sourceAddress} 遥控")
+                                                                    }
                                                                     PairingPayloadKind.URL -> model.importUrl(confirmed.config)
                                                                     PairingPayloadKind.FILE -> model.importPairedFile(confirmed.fileName, confirmed.config)
                                                                     PairingPayloadKind.JSON -> model.importText(confirmed.config)
@@ -2365,7 +2380,7 @@ private fun pairingSummary(request: PairingRequest, kb: Int = (request.config.to
                                                             }
                                                         }
                                                         TvAction("拒绝") {
-                                                            server.pending.remove(request)
+                                                            server.rejectRequest(request.id)
                                                             onRefreshRequests()
                                                         }
                                                     }

@@ -110,36 +110,51 @@ class Batch3EnhancementTest {
         server.onRemoteSearch = { q -> searched = q }
         server.onRemoteKey = { k -> keySent = k }
 
+        val clientIp = "192.168.1.88"
         try {
             val port = server.start(ttlMs = 15 * 60_000L)
             assertTrue(port > 0)
             assertTrue(server.remainingMs() > 10 * 60_000L)
 
+            // 未授权设备一律 403，并在电视端生成一次授权的待确认请求（同设备去重），不可借用其他 IP
+            val (denied, _) = server.handleRemoteKey(server.nonce, server.shortCode, clientIp, "HOME")
+            assertEquals(403, denied)
+            assertNull(keySent)
+            val authReq = server.pending.single { it.kind == PairingPayloadKind.REMOTE_AUTH }
+            assertEquals(clientIp, authReq.sourceAddress)
+            assertEquals(403, server.handleRemoteKey(server.nonce, server.shortCode, clientIp, "HOME").first)
+            assertEquals(403, server.handleRemoteKey(server.nonce, server.shortCode, "192.168.1.99", "HOME").first)
+            // 同 IP 去重，但不同设备各自生成一条授权请求；不同设备互不借用授权
+            assertEquals(2, server.pending.count { it.kind == PairingPayloadKind.REMOTE_AUTH })
+            assertNotNull(server.takeRequest(authReq.id))
+            server.approveClient(authReq.sourceAddress)
+            assertEquals(403, server.handleRemoteKey(server.nonce, server.shortCode, "192.168.1.99", "HOME").first)
+
             // 推流播放：正常与非法协议拦截
-            val (okPlay, _) = server.handleRemotePlay(server.nonce, server.shortCode, "https://cdn.example/4k.m3u8", "测试4K")
+            val (okPlay, _) = server.handleRemotePlay(server.nonce, server.shortCode, clientIp, "https://cdn.example/4k.m3u8", "测试4K")
             assertEquals(200, okPlay)
             assertEquals("https://cdn.example/4k.m3u8" to "测试4K", played)
 
-            val (badProto, _) = server.handleRemotePlay(server.nonce, server.shortCode, "javascript:alert(1)", "bad")
+            val (badProto, _) = server.handleRemotePlay(server.nonce, server.shortCode, clientIp, "javascript:alert(1)", "bad")
             assertEquals(400, badProto)
 
             // 远程搜片：正常与空词拦截
-            val (okSearch, _) = server.handleRemoteSearch(server.nonce, server.shortCode, "流浪地球2")
+            val (okSearch, _) = server.handleRemoteSearch(server.nonce, server.shortCode, clientIp, "流浪地球2")
             assertEquals(200, okSearch)
             assertEquals("流浪地球2", searched)
 
-            val (emptySearch, _) = server.handleRemoteSearch(server.nonce, server.shortCode, "   ")
+            val (emptySearch, _) = server.handleRemoteSearch(server.nonce, server.shortCode, clientIp, "   ")
             assertEquals(400, emptySearch)
 
             // 虚拟遥控：正常、非法按键与错误短码
-            val (okKey, _) = server.handleRemoteKey(server.nonce, server.shortCode, "play_pause")
+            val (okKey, _) = server.handleRemoteKey(server.nonce, server.shortCode, clientIp, "play_pause")
             assertEquals(200, okKey)
             assertEquals("PLAY_PAUSE", keySent)
 
-            val (badKey, _) = server.handleRemoteKey(server.nonce, server.shortCode, "REBOOT_BOX")
+            val (badKey, _) = server.handleRemoteKey(server.nonce, server.shortCode, clientIp, "REBOOT_BOX")
             assertEquals(400, badKey)
 
-            val (badCode, _) = server.handleRemoteKey(server.nonce, "000000", "OK")
+            val (badCode, _) = server.handleRemoteKey(server.nonce, "000000", clientIp, "OK")
             assertEquals(429, badCode)
         } finally {
             server.stop()
@@ -198,19 +213,31 @@ class Batch3EnhancementTest {
             assertTrue(server.isRunning())
             assertEquals(Long.MAX_VALUE, server.remainingMs())
 
-            // 免配对码（空 code）即可完成遥控、搜片、推流与推送链接
-            val (kStatus, _) = server.handleRemoteKey(server.nonce, "", "home")
+            // 首次遥控请求被 403 拦截并生成授权请求；电视端允许后，免配对码（空 code）即可遥控、搜片、推流与推送链接
+            val clientIp = "192.168.1.88"
+            val (denied, _) = server.handleRemoteKey(server.nonce, "", clientIp, "home")
+            assertEquals(403, denied)
+            val authReq = server.pending.single { it.kind == PairingPayloadKind.REMOTE_AUTH }
+            assertNotNull(server.takeRequest(authReq.id))
+            server.approveClient(authReq.sourceAddress)
+
+            val (kStatus, _) = server.handleRemoteKey(server.nonce, "", clientIp, "home")
             assertEquals(200, kStatus)
             assertEquals("HOME", lastKey)
 
-            val (sStatus, _) = server.handleRemoteSearch(server.nonce, "", "沙丘2")
+            val (sStatus, _) = server.handleRemoteSearch(server.nonce, "", clientIp, "沙丘2")
             assertEquals(200, sStatus)
 
-            val (pStatus, _) = server.handleRemotePlay(server.nonce, "", "https://cdn.example/demo.m3u8", "沙丘2")
+            val (pStatus, _) = server.handleRemotePlay(server.nonce, "", clientIp, "https://cdn.example/demo.m3u8", "沙丘2")
             assertEquals(200, pStatus)
 
-            val (uStatus, _) = server.submitPayload(server.nonce, "", "url", "https://example.com/live.m3u", "192.168.1.88")
+            val (uStatus, _) = server.submitPayload(server.nonce, "", "url", "https://example.com/live.m3u", clientIp)
             assertEquals(200, uStatus)
+
+            // 服务重启（会话重置）后设备授权清空，需重新在电视上确认
+            server.stop()
+            server.start(ttlMs = 0L, preferredPort = 0)
+            assertEquals(403, server.handleRemoteKey(server.nonce, "", clientIp, "home").first)
         } finally {
             server.stop()
         }
@@ -287,6 +314,12 @@ class Batch3EnhancementTest {
         try {
             val port = server.start(ttlMs = 0L, preferredPort = 0)
             assertTrue(port > 0)
+
+            // 授权本机回环地址（127.0.0.1），随后突发按键走真实 HTTP 通道
+            assertEquals(403, server.handleRemoteKey(server.nonce, "", "127.0.0.1", "OK").first)
+            val authReq = server.pending.single { it.kind == PairingPayloadKind.REMOTE_AUTH }
+            assertNotNull(server.takeRequest(authReq.id))
+            server.approveClient(authReq.sourceAddress)
 
             // 模拟手机浏览器同时开启 4 条空闲预连接（连上后不发送任何字节），绝不可阻塞按键通道！
             idleSockets.forEach { it.connect(java.net.InetSocketAddress("127.0.0.1", port), 1000) }

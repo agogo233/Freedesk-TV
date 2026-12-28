@@ -18,8 +18,6 @@ class RuntimeArtifacts(context: Context) {
         }
         require(inspection.executable) { "运行包不属于可执行档案；请核对原生依赖、额外加载或禁用宿主能力" }
         if (inspection.restrictedDexExecutable) RestrictedDexProfiles.validate(source, inspection)
-        if (inspection.protectedDexExecutable) ProtectedDexProfiles.validate(source, inspection)
-        if (inspection.eggpDexExecutable) EggpDexProfile.validate(source, inspection)
         val target = file(inspection.sha256, reference.profile)
         if (!target.exists()) {
             val temporary = File.createTempFile("runtime-", ".tmp", directory)

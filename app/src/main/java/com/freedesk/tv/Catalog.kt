@@ -61,7 +61,7 @@ data class Source(val id: String, val name: String, val url: String, val kind: I
         val flagsBound = if (vipFlags.isEmpty()) legacy else stableId(legacy, JSONArray(vipFlags).toString())
         // Old builds incorrectly loaded spider instead of the JS api. Do not inherit those approvals.
         val jsBound = if (jsUsesSeparateApi()) stableId(flagsBound, "js-api-runtime-v1") else flagsBound
-        val policy = RestrictedDexProfiles.policyTag(this).ifEmpty { EggpDexProfile.policyTag(this) }
+        val policy = RestrictedDexProfiles.policyTag(this)
         if (policy.isNotEmpty()) stableId(jsBound, policy) else jsBound
     }
     val runtimeApproved: Boolean by lazy(LazyThreadSafetyMode.PUBLICATION) {

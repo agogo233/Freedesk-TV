@@ -280,7 +280,7 @@ class OptimizationFixesTest {
         assertEquals("", ref.md5)
     }
 
-    @Test fun genericProtectedAndNativeDexBecomeExecutableWhileUnpackagedNativeStaysBlocked() {
+    @Test fun genericProtectedAndNativeDexStayBlockedWhileUnpackagedNativeStaysBlocked() {
         val guardInspection = RuntimeInspection(
             sha256 = "1688386d2e21a75f3f086b3680df7cbd7e838714804f3182b8bfd64e9fbb4531",
             bytes = 1_200_000,
@@ -300,16 +300,16 @@ class OptimizationFixesTest {
             hasInitClass = true,
         )
         assertFalse(guardInspection.protectedDexExecutable)
-        assertTrue(guardInspection.genericProtectedDexExecutable)
-        assertTrue(guardInspection.executable)
-        assertEquals("通用保护壳 DEX", guardInspection.tierLabel)
+        assertFalse(guardInspection.genericProtectedDexExecutable)
+        assertFalse(guardInspection.executable)
+        assertEquals("不兼容", guardInspection.tierLabel)
 
         val genericNative = guardInspection.copy(
             protectedPayload = false,
             protectedPayloads = emptyList(),
         )
-        assertTrue(genericNative.genericNativeDexExecutable)
-        assertTrue(genericNative.executable)
+        assertFalse(genericNative.genericNativeDexExecutable)
+        assertFalse(genericNative.executable)
 
         // 包内没有打包原生库但声明原生加载：仍必须保持不可直接执行。
         val unpackaged = genericNative.copy(nativeAbis = emptyList(), nativeLibraries = emptyList())
@@ -1261,7 +1261,7 @@ class OptimizationFixesTest {
         assertEquals(256 * 1024, RUNTIME_INLINE_REPLY_BYTES)
     }
 
-    @Test fun remoteProtectedShellBootstrapRecognizedWhilePreservingUnpackagedNativeSafety() {
+    @Test fun remoteProtectedShellBootstrapStaysBlockedWhilePreservingUnpackagedNativeSafety() {
         val bootstrap = RuntimeInspection(
             sha256 = "c".repeat(64),
             bytes = 22_859,
@@ -1275,9 +1275,9 @@ class OptimizationFixesTest {
             hasInitClass = true,
             remoteProtectedBootstrap = true,
         )
-        assertTrue(bootstrap.remoteProtectedDexExecutable)
-        assertTrue(bootstrap.executable)
-        assertEquals("远程保护壳 DEX", bootstrap.tierLabel)
+        assertFalse(bootstrap.remoteProtectedDexExecutable)
+        assertFalse(bootstrap.executable)
+        assertEquals("不兼容", bootstrap.tierLabel)
 
         // 无远程保护壳引导特征（缺少 DexClassLoader/引导载荷或缺少 Init 类）仍必须严守不可执行契约
         val plainUnpackaged = bootstrap.copy(remoteProtectedBootstrap = false)

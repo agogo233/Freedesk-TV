@@ -53,9 +53,8 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
                              val protectedPayloads: List<ProtectedPayloadInfo> = emptyList(),
                              val nativeExecutionProfile: String = "",
                              val dexLoading: Boolean = false, val nativeLoading: Boolean = false,
-                             val restrictedDexProfile: String = "", val md5HintMismatch: Boolean = false,
-                             val protectedDexProfile: String = "", val eggpDexProfile: String = "",
-                             val hasInitClass: Boolean = false,
+                              val restrictedDexProfile: String = "", val md5HintMismatch: Boolean = false,
+                              val hasInitClass: Boolean = false,
                              val remoteProtectedBootstrap: Boolean = false,
                              val requiresForegroundPopup: Boolean = false) {
     val unpackagedNativeLoading get() = nativeLoading && nativeLibraries.isEmpty()
@@ -64,25 +63,12 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
     val nativeExecutable get() = profile == Profile.DEX && siteClassFound && nativeLibraries.isNotEmpty() && !protectedPayload && !dexLoading && !processExecution && nativeExecutionProfile.isNotBlank()
     val restrictedDexExecutable get() = profile == Profile.DEX && siteClassFound && nativeLibraries.isEmpty() && nativeAbis.isEmpty() &&
         !protectedPayload && !dexLoading && restrictedDexProfile in setOf(RestrictedDexProfiles.JPYS, RestrictedDexProfiles.JPYS_CURRENT, RestrictedDexProfiles.GZ360_CURRENT, RestrictedDexProfiles.OWNED)
-    val protectedDexExecutable get() = profile == Profile.DEX && siteClassFound && protectedPayload && nativeLibraries.isNotEmpty() &&
-        ProtectedDexProfiles.matches(this)
-    val eggpDexExecutable get() = profile == Profile.DEX && siteClassFound && nativeAbis.isEmpty() && nativeLibraries.isEmpty() &&
-        !protectedPayload && !nativeLoading && eggpDexProfile in setOf(EggpDexProfile.ID, EggpDexProfile.PACKAGE) && sha256 == EggpDexProfile.ROOT_SHA
-    /** 通用保护壳 DEX 契约：包含保护载荷、原生解密库及有效入口（站点类或 Init 引导类），无需硬编码历史 SHA-256。 */
-    val genericProtectedDexExecutable get() = profile == Profile.DEX && !protectedDexExecutable &&
-        protectedPayload && nativeLibraries.isNotEmpty() && (siteClassFound || hasInitClass)
-    /** 通用远程保护壳引导 DEX 契约：一级轻量壳包含 Init 引导类与二级加载器/引导载荷特征，运行时按本机 ABI 拉取校验后的加密载荷与原生解密库。 */
-    val remoteProtectedDexExecutable get() = profile == Profile.DEX && !plainExecutable && !nativeExecutable &&
-        !restrictedDexExecutable && !protectedDexExecutable && !eggpDexExecutable &&
-        !genericProtectedDexExecutable && siteClassFound && hasInitClass &&
-        nativeLoading && nativeLibraries.isEmpty() && remoteProtectedBootstrap
-    /** 通用原生/扩展 DEX 契约：含包内自带原生库或二级加载/进程引用，且站点类存在、无缺失原生库。 */
-    val genericNativeDexExecutable get() = profile == Profile.DEX && !plainExecutable && !nativeExecutable &&
-        !restrictedDexExecutable && !protectedDexExecutable && !eggpDexExecutable && !protectedPayload &&
-        siteClassFound && !unpackagedNativeLoading && (nativeLibraries.isNotEmpty() || dexLoading || processExecution)
-    val executable get() = plainExecutable || jsExecutable || nativeExecutable || restrictedDexExecutable ||
-        protectedDexExecutable || eggpDexExecutable || genericProtectedDexExecutable ||
-        remoteProtectedDexExecutable || genericNativeDexExecutable
+    val protectedDexExecutable get() = false
+    val eggpDexExecutable get() = false
+    val genericProtectedDexExecutable get() = false
+    val remoteProtectedDexExecutable get() = false
+    val genericNativeDexExecutable get() = false
+    val executable get() = plainExecutable || jsExecutable || nativeExecutable || restrictedDexExecutable
     val tierLabel: String get() = when {
         !executable -> "不兼容"
         jsExecutable -> "标准 JS"
@@ -98,7 +84,8 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
         executable -> ""
         !siteClassFound && profile == Profile.DEX -> "运行包未包含所声明的站点类"
         unpackagedNativeLoading -> "声明原生加载接口，但包内未打包原生库"
-        protectedPayload && nativeLibraries.isEmpty() -> "包含保护载荷但缺少对应原生解密库"
+        protectedPayload -> "包含保护载荷，但保护壳执行契约已移除，此类运行包不予批准"
+        codeLoading || dexLoading || nativeLoading || processExecution -> "扩展执行契约已移除，此类运行包不予批准"
         else -> "运行包引用未获审核的宿主能力"
     }
     val summary get() = (if (md5HintMismatch) "配置MD5缓存提示未命中；以实际SHA-256审核，不自动信任。" else "") +
@@ -110,15 +97,14 @@ data class RuntimeInspection(val sha256: String, val bytes: Int, val md5Checked:
         Profile.DEX -> when {
             eggpDexExecutable -> "eggp DEX 已匹配整包初始化档案：绑定真实 Application，由站点执行自身初始化；尚未执行"
             restrictedDexExecutable -> "受限DEX审核档案 $restrictedDexProfile：跳过全局初始化并排除指定辅助类；仍需设备验收，尚未执行"
-            protectedDexExecutable -> "保护DEX／JNI 已匹配固定整包档案 $protectedDexProfile；初始化将加载包内保护载荷，尚未执行" +
-                if (protectedDexProfile == ProtectedDexProfiles.CURRENT) "；新版实验适配，尚未完成设备播放验收" else ""
+            protectedDexExecutable -> "保护DEX／JNI 已匹配固定整包档案；初始化将加载包内保护载荷，尚未执行"
             genericProtectedDexExecutable -> formatGenericProtectedSummary()
             remoteProtectedDexExecutable -> "已识别远程保护壳引导 DEX（运行时将在独立 :sources 进程按本机 ABI 加载加密载荷与原生解密库）；授权绑定当前 SHA-256，包更新自动失效"
             nativeExecutable -> "DEX／JNI 已匹配审核白名单 $nativeExecutionProfile；仍需设备执行验证，尚未执行"
             genericNativeDexExecutable -> "已识别通用扩展 DEX（${if (nativeAbis.isNotEmpty()) "原生库 ${nativeAbis.joinToString("/")}" else "含动态加载/扩展调用"}）；核查信任后可按 SHA-256 批准"
             !siteClassFound -> "运行包未包含此站点类；尚未执行"
             unpackagedNativeLoading -> "引用原生加载接口，但包内未提供原生库；二级依赖仍需核查，尚未执行"
-            protectedPayload -> "包含保护载荷但缺少可用原生库或 Init 入口，无法加载"
+            protectedPayload -> "包含保护载荷，但保护壳执行契约已移除，此类运行包不予批准执行"
             else -> "DEX 与站点类已识别；尚未执行"
         }
     }
@@ -209,8 +195,6 @@ object RuntimePackage {
                 nativeLoading = nativeLoading,
                 restrictedDexProfile = RestrictedDexProfiles.identify(sha256, reference.className),
                 md5HintMismatch = hintMismatch,
-                protectedDexProfile = ProtectedDexProfiles.identify(sha256, reference.className),
-                eggpDexProfile = EggpDexProfile.identify(sha256, reference.className),
                 hasInitClass = hasInitClass,
                 remoteProtectedBootstrap = remoteProtectedBootstrap,
                 requiresForegroundPopup = requiresForegroundPopup,

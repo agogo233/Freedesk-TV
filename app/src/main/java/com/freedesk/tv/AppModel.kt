@@ -1581,8 +1581,6 @@ class AppModel internal constructor(application: Application, private val store:
                                         !nativeOk -> nativeReason
                                         !ins.executable -> ins.rejectionReason.ifBlank { "不支持的运行包结构" }
                                         ins.restrictedDexExecutable -> runCatching { RestrictedDexProfiles.validate(refreshedSrc, ins) }.exceptionOrNull()?.message.orEmpty()
-                                        ins.protectedDexExecutable -> runCatching { ProtectedDexProfiles.validate(refreshedSrc, ins) }.exceptionOrNull()?.message.orEmpty()
-                                        ins.eggpDexExecutable -> runCatching { EggpDexProfile.validate(refreshedSrc, ins) }.exceptionOrNull()?.message.orEmpty()
                                         else -> ""
                                     }
 
@@ -1631,14 +1629,13 @@ class AppModel internal constructor(application: Application, private val store:
                                     else -> inspections.values.firstOrNull { it.executable }?.tierLabel ?: firstInspection.tierLabel
                                 }
                                 val riskHint = when {
-                                    firstInspection.protectedPayload -> "含加密保护载荷与原生库，运行时由包内原生库解出二级代码；独立 :sources 进程共享应用权限。"
-                                    firstInspection.remoteProtectedDexExecutable -> "一级轻量引导保护壳，运行时按本机 ABI 加载远程加密载荷与原生解密库；独立 :sources 进程共享应用权限。"
+                                    firstInspection.protectedPayload -> "含加密保护载荷与原生库；保护壳执行契约已移除，此类运行包不予批准。"
+                                    firstInspection.remoteProtectedDexExecutable -> "一级轻量引导保护壳，保护壳执行契约已移除，此类运行包不予批准。"
                                     firstInspection.nativeLibraries.isNotEmpty() -> "含原生 .so 库（${firstInspection.nativeAbis.joinToString("/")}）；仅在信任来源时批准。"
                                     firstInspection.profile == Profile.JS -> "运行于受限 QuickJS 沙箱，仅暴露白名单宿主 API。"
                                     else -> "独立 :sources 进程运行，授权绑定当前 SHA-256，包更新后自动失效。"
                                 }
                                 val nativeSummary = when {
-                                    firstInspection.remoteProtectedDexExecutable -> "运行时按本机 ${deviceAbi ?: ""} 自动拉取匹配原生解密库"
                                     firstInspection.nativeAbis.isEmpty() -> "纯字节码/脚本（无原生库）"
                                     else -> "原生架构：${firstInspection.nativeAbis.joinToString("/")} · ${if (nativeOk) "本机 ${deviceAbi ?: ""} 适配正常" else nativeReason}"
                                 }

@@ -48,14 +48,14 @@ class Newwex4kP0RegressionTest {
             protectedPayloads = listOf(ProtectedPayloadInfo("assets/wexshinidie.guard", 1_001_686, "e4d560e1".padEnd(64, '0'))),
             hasInitClass = true,
         )
-        assertTrue(inspection.genericProtectedDexExecutable)
+        assertFalse(inspection.genericProtectedDexExecutable)
         assertFalse(inspection.protectedDexExecutable)
+        assertFalse(inspection.executable)
         val summary = inspection.formatGenericProtectedSummary(siteHitCount = 86, siteTotalCount = 86)
         assertTrue(summary.contains("930246fdce1ab6b0"))
         assertTrue(summary.contains("MD5一致"))
         assertTrue(summary.contains("armeabi-v7a/arm64-v8a"))
         assertTrue(summary.contains("86/86"))
-        assertTrue(inspection.summary.contains("930246fdce1ab6b0"))
     }
 
     // T2: 多画质候选阶梯排序、ResolvedPlayback 透传、回环代理去壳兜底与同集降档决策

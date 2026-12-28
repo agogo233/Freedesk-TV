@@ -298,8 +298,6 @@ class SourceRuntimeService : Service() {
                     }
                     require(inspection.executable) { "运行包不属于已批准的可执行档案" }
                     if (inspection.restrictedDexExecutable) RestrictedDexProfiles.validate(source, inspection)
-                    if (inspection.protectedDexExecutable) ProtectedDexProfiles.validate(source, inspection)
-                    if (inspection.eggpDexExecutable) EggpDexProfile.validate(source, inspection)
                     val config = JSONObject(source.siteConfig.ifBlank { "{}" })
                     val extend = config.opt("ext")?.takeUnless { it == JSONObject.NULL }?.toString().orEmpty()
                     val extendTarget = resolveExtendRelativeUrls(extend, source.configBase.ifBlank { source.origin })
@@ -473,8 +471,7 @@ class SourceRuntimeService : Service() {
                             }
                             // Some packages contain their own public port bridge; keep its listener synced across primary & Init.loader().
                             syncProxyBridge(loader, com.github.catvod.Proxy.getPort(), com.github.catvod.Proxy.getLanHost())
-                            if (inspection.eggpDexExecutable) EggpDexProfile.bindApplication(loader, applicationContext)
-                            val initMethod = if (inspection.restrictedDexExecutable || needsProtectedInit || inspection.eggpDexExecutable) null else optionalSourceHook(loader, "com.github.catvod.spider.Init", "init", android.content.Context::class.java)
+                            val initMethod = if (inspection.restrictedDexExecutable || needsProtectedInit) null else optionalSourceHook(loader, "com.github.catvod.spider.Init", "init", android.content.Context::class.java)
                             if (initMethod != null) {
                                 initMethod.invoke(null, applicationContext)
                             }
@@ -830,8 +827,6 @@ class SourceRuntimeService : Service() {
             parsed.toInspection(reference)
         }
         if (!inspection.executable || inspection.restrictedDexExecutable) return
-        if (inspection.protectedDexExecutable) ProtectedDexProfiles.validate(source, inspection)
-        if (inspection.eggpDexExecutable) EggpDexProfile.validate(source, inspection)
         val dexFilePath = cachedDex?.dexFilePath ?: prepareDexLoadableFile(file, readRawBytes(), inspection.sha256)
         val nativeDirectory = if (cachedDex != null) {
             cachedDex.nativeDirPath?.let { java.io.File(it) }
